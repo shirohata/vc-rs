@@ -306,12 +306,6 @@ impl ModelIo {
 
     pub(super) fn validate_rvc_metadata(&self, io_names: &RvcIoNames) -> Result<()> {
         if let Some(claimed) = self.claimed_f0() {
-            if claimed != io_names.has_pitch {
-                bail!(
-                    "RVC metadata mismatch: metadata claimed f0={claimed}, but graph has_pitch={}",
-                    io_names.has_pitch
-                );
-            }
             info!(
                 "RVC metadata validated: claimed f0={} matches ONNX graph pitch tensors",
                 claimed

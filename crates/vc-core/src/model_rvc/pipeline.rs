@@ -587,14 +587,20 @@ impl RvcPipeline {
         .with_gpu_priority(config.gpu_priority)
         .with_gpu_device_id(gpu_device_id)
         .with_optional_model_cache_key(contentvec_model_cache_key);
-        let rmvpe_profile = TensorRtSessionProfile::single_input(
-            ModelRole::Rmvpe,
-            "waveform",
-            rmvpe_input_samples_16k,
-        )
-        .with_gpu_priority(config.gpu_priority)
-        .with_gpu_device_id(gpu_device_id)
-        .with_optional_model_cache_key(rmvpe_model_cache_key);
+        let rmvpe_profile = if rvc_info.has_pitch {
+            Some(
+                TensorRtSessionProfile::single_input(
+                    ModelRole::Rmvpe,
+                    "waveform",
+                    rmvpe_input_samples_16k,
+                )
+                .with_gpu_priority(config.gpu_priority)
+                .with_gpu_device_id(gpu_device_id)
+                .with_optional_model_cache_key(rmvpe_model_cache_key),
+            )
+        } else {
+            None
+        };
         #[cfg(feature = "ort")]
         let shared_waveform_shape = [1usize, input_samples_16k];
         #[cfg(feature = "ort")]
@@ -644,7 +650,10 @@ impl RvcPipeline {
                 config.sample_rate,
                 config.chunk_samples,
                 contentvec_profile.profile_shapes,
-                rmvpe_profile.profile_shapes,
+                rmvpe_profile
+                    .as_ref()
+                    .map(|p| p.profile_shapes.as_str())
+                    .unwrap_or("none"),
                 rvc_profile.profile_shapes
             );
 
@@ -652,6 +661,7 @@ impl RvcPipeline {
                     let f0_path = config
                         .f0_model
                         .ok_or_else(|| anyhow!("F0-enabled RVC model requires an F0 model (RMVPE)"))?;
+                    let profile = rmvpe_profile.as_ref().unwrap();
                     report_progress(
                         &config,
                         LoadProgress::LoadingModel {
@@ -661,7 +671,7 @@ impl RvcPipeline {
                     let mut pitch_probe = RmvpePitchSession::load(
                         f0_path,
                         config.provider,
-                        Some(rmvpe_profile.clone()),
+                        Some(profile.clone()),
                         TensorRtRunMode::PinnedCpu,
                         TensorRtSessionPurpose::Probe,
                     )?;
@@ -671,7 +681,7 @@ impl RvcPipeline {
                     let mut pitch = RmvpePitchSession::load(
                         f0_path,
                         config.provider,
-                        Some(rmvpe_profile),
+                        rmvpe_profile.clone(),
                         tensor_rt_run_mode,
                         TensorRtSessionPurpose::Final,
                     )?;
@@ -735,7 +745,10 @@ impl RvcPipeline {
                     .as_ref()
                     .map(|profile| profile.profile_shapes.as_str())
                     .unwrap_or("none"),
-                rmvpe_profile.profile_shapes,
+                rmvpe_profile
+                    .as_ref()
+                    .map(|p| p.profile_shapes.as_str())
+                    .unwrap_or("none"),
                 rvc_profile.profile_shapes
             );
             report_native_load_progress(&config, &rvc_profile, LoadModelRole::Rvc);
@@ -761,11 +774,12 @@ impl RvcPipeline {
                 let f0_path = config
                     .f0_model
                     .ok_or_else(|| anyhow!("F0-enabled RVC model requires an F0 model (RMVPE)"))?;
-                report_native_load_progress(&config, &rmvpe_profile, LoadModelRole::Rmvpe);
+                let profile = rmvpe_profile.as_ref().unwrap();
+                report_native_load_progress(&config, profile, LoadModelRole::Rmvpe);
                 let mut pitch = RmvpePitchSession::load(
                     f0_path,
                     config.provider,
-                    Some(rmvpe_profile),
+                    rmvpe_profile.clone(),
                     tensor_rt_run_mode,
                     TensorRtSessionPurpose::Final,
                 )?;
@@ -839,7 +853,10 @@ impl RvcPipeline {
                     .as_ref()
                     .map(|profile| profile.profile_shapes.as_str())
                     .unwrap_or("none"),
-                rmvpe_profile.profile_shapes,
+                rmvpe_profile
+                    .as_ref()
+                    .map(|p| p.profile_shapes.as_str())
+                    .unwrap_or("none"),
                 rvc_profile.profile_shapes
             );
 
@@ -856,7 +873,7 @@ impl RvcPipeline {
                     let mut pitch = RmvpePitchSession::load(
                         f0_path,
                         config.provider,
-                        Some(rmvpe_profile),
+                        rmvpe_profile.clone(),
                         tensor_rt_run_mode,
                         TensorRtSessionPurpose::Final,
                     )?;
