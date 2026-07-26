@@ -136,8 +136,10 @@ pub(crate) struct NativeGtcrnEngine {
 struct NativeRvcInputNames {
     feats: CString,
     p_len: CString,
-    pitch: CString,
-    pitchf: CString,
+    /// `None` when the model is F0-disabled (no pitch input in the ONNX graph).
+    /// The FFI call receives a null name pointer so the C++ shim skips binding.
+    pitch: Option<CString>,
+    pitchf: Option<CString>,
     sid: CString,
 }
 
@@ -413,12 +415,21 @@ impl NativeRvcEngine {
         channels: usize,
         names: &RvcIoNames,
     ) -> Result<Self> {
-        let pitch_shape = profile.fixed_input_dims(&names.pitch)?;
-        let frames = pitch_shape
-            .get(1)
-            .copied()
-            .and_then(NonZeroUsize::new)
-            .ok_or_else(|| anyhow!("RVC pitch profile must be [1, frames] with frames > 0"))?;
+        let frames = if let Some(pitch_name) = names.pitch.as_ref() {
+            let pitch_shape = profile.fixed_input_dims(pitch_name)?;
+            pitch_shape
+                .get(1)
+                .copied()
+                .and_then(NonZeroUsize::new)
+                .ok_or_else(|| anyhow!("RVC pitch profile must be [1, frames] with frames > 0"))?
+        } else {
+            let feats_shape = profile.fixed_input_dims(&names.feats)?;
+            feats_shape
+                .get(1)
+                .copied()
+                .and_then(NonZeroUsize::new)
+                .ok_or_else(|| anyhow!("RVC feats profile must be [1, frames, channels] with frames > 0"))?
+        };
         let channels =
             NonZeroUsize::new(channels).ok_or_else(|| anyhow!("RVC channels is zero"))?;
         // The scalar inputs (p_len/sid) are not part of the shape profile; add
@@ -443,17 +454,21 @@ impl NativeRvcEngine {
             profile.gpu_device_id,
         )?;
         let output_len = engine_output_len(handle)?;
+        let pitch_desc = if names.has_pitch {
+            format!("pitch={},pitchf={}", names.pitch.as_deref().unwrap_or("none"), names.pitchf.as_deref().unwrap_or("none"))
+        } else {
+            "disabled".to_string()
+        };
         info!(
-            "loaded native TensorRT RVC engine model={} engine={} frames={} channels={} inputs=[{},{},{},{},{}] output={} output_len={}",
+            "loaded native TensorRT RVC engine model={} engine={} frames={} channels={} inputs=[{},{},{}] pitch={} output={} output_len={}",
             model_path.display(),
             path.display(),
             frames.get(),
             channels.get(),
             names.feats,
             names.p_len,
-            names.pitch,
-            names.pitchf,
             names.sid,
+            pitch_desc,
             names.audio,
             output_len.get()
         );
@@ -484,7 +499,7 @@ impl NativeRvcEngine {
                 self.frames.get() * self.channels.get()
             );
         }
-        if pitch.len() != self.frames.get() || pitchf.len() != self.frames.get() {
+        if !pitch.is_empty() && (pitch.len() != self.frames.get() || pitchf.len() != self.frames.get()) {
             bail!(
                 "native TensorRT RVC pitch length mismatch: pitch={} pitchf={} expected={}",
                 pitch.len(),
@@ -1082,11 +1097,13 @@ fn native_rvc_input_names(names: &RvcIoNames) -> Result<NativeRvcInputNames> {
             format!("RVC {role} input name '{name}' contains an interior NUL byte")
         })
     };
+    let pitch = names.pitch.as_deref().map(|n| to_c(n, "pitch")).transpose()?;
+    let pitchf = names.pitchf.as_deref().map(|n| to_c(n, "pitchf")).transpose()?;
     Ok(NativeRvcInputNames {
         feats: to_c(&names.feats, "feats")?,
         p_len: to_c(&names.p_len, "p_len")?,
-        pitch: to_c(&names.pitch, "pitch")?,
-        pitchf: to_c(&names.pitchf, "pitchf")?,
+        pitch,
+        pitchf,
         sid: to_c(&names.sid, "sid")?,
     })
 }
@@ -1152,8 +1169,8 @@ fn infer_rvc(
             engine.handle.as_ptr(),
             engine.input_names.feats.as_ptr(),
             engine.input_names.p_len.as_ptr(),
-            engine.input_names.pitch.as_ptr(),
-            engine.input_names.pitchf.as_ptr(),
+            engine.input_names.pitch.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+            engine.input_names.pitchf.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
             engine.input_names.sid.as_ptr(),
             rnd_name_ptr,
             rnd_ptr,

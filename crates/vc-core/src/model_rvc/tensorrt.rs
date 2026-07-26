@@ -124,15 +124,19 @@ impl TensorRtSessionProfile {
                 name: names.feats.clone(),
                 dims: vec![1, frames, channels],
             },
-            TensorRtInputShape {
-                name: names.pitch.clone(),
-                dims: vec![1, frames],
-            },
-            TensorRtInputShape {
-                name: names.pitchf.clone(),
-                dims: vec![1, frames],
-            },
         ];
+        if let Some(pitch) = names.pitch.as_ref() {
+            inputs.push(TensorRtInputShape {
+                name: pitch.clone(),
+                dims: vec![1, frames],
+            });
+        }
+        if let Some(pitchf) = names.pitchf.as_ref() {
+            inputs.push(TensorRtInputShape {
+                name: pitchf.clone(),
+                dims: vec![1, frames],
+            });
+        }
         // Latent-noise input, when the export exposes it: [1, inter_channels,
         // frames]. Including it in the fixed profile makes the native builder's
         // optimization profile and the IoBinding shapes agree with the model.
@@ -473,8 +477,8 @@ impl RmvpeTensorRtPinnedBinding {
 pub(super) struct RvcTensorRtPinnedBinding {
     pub(super) binding: IoBinding,
     pub(super) feats: Tensor<f32>,
-    pub(super) pitch: Tensor<i64>,
-    pub(super) pitchf: Tensor<f32>,
+    pub(super) pitch: Option<Tensor<i64>>,
+    pub(super) pitchf: Option<Tensor<f32>>,
     pub(super) p_len: Tensor<i64>,
     pub(super) sid: Tensor<i64>,
     /// Latent-noise input buffer, when the export takes `rnd`. Re-bound per run
@@ -529,10 +533,15 @@ impl RvcTensorRtPinnedBinding {
             tensor_rt_pinned_allocator(session, MemoryType::CPUOutput, gpu_device_id)?;
         let feats = Tensor::<f32>::new(&input_allocator, feats_shape.to_vec())
             .context("failed to allocate TensorRT RVC input 'feats'")?;
-        let pitch = Tensor::<i64>::new(&input_allocator, pitch_shape.to_vec())
-            .context("failed to allocate TensorRT RVC input 'pitch'")?;
-        let pitchf = Tensor::<f32>::new(&input_allocator, pitch_shape.to_vec())
-            .context("failed to allocate TensorRT RVC input 'pitchf'")?;
+        let (pitch, pitchf) = if names.has_pitch {
+            let pitch = Tensor::<i64>::new(&input_allocator, pitch_shape.to_vec())
+                .context("failed to allocate TensorRT RVC input 'pitch'")?;
+            let pitchf = Tensor::<f32>::new(&input_allocator, pitch_shape.to_vec())
+                .context("failed to allocate TensorRT RVC input 'pitchf'")?;
+            (Some(pitch), Some(pitchf))
+        } else {
+            (None, None)
+        };
         let mut p_len = Tensor::<i64>::new(&input_allocator, vec![1usize])
             .context("failed to allocate TensorRT RVC input 'p_len'")?;
         let mut sid = Tensor::<i64>::new(&input_allocator, vec![1usize])
@@ -909,10 +918,10 @@ pub(super) struct RvcTensorRtGraphBinding {
     pub(super) binding: IoBinding,
     pub(super) host_feats: Tensor<f32>,
     pub(super) device_feats: Tensor<f32>,
-    pub(super) host_pitch: Tensor<i64>,
-    pub(super) device_pitch: Tensor<i64>,
-    pub(super) host_pitchf: Tensor<f32>,
-    pub(super) device_pitchf: Tensor<f32>,
+    pub(super) host_pitch: Option<Tensor<i64>>,
+    pub(super) device_pitch: Option<Tensor<i64>>,
+    pub(super) host_pitchf: Option<Tensor<f32>>,
+    pub(super) device_pitchf: Option<Tensor<f32>>,
     pub(super) host_p_len: Tensor<i64>,
     pub(super) device_p_len: Tensor<i64>,
     pub(super) host_sid: Tensor<i64>,
@@ -960,18 +969,40 @@ impl RvcTensorRtGraphBinding {
         let mut device_feats = Tensor::<f32>::new(&device_allocator, feats_shape.to_vec())
             .context("failed to allocate TensorRT RVC CUDA input 'feats'")?;
         copy_f32_tensor_to_device(&host_feats, &mut device_feats, "feats")?;
-        let mut host_pitch = Tensor::<i64>::new(&host_input_allocator, pitch_shape.to_vec())
-            .context("failed to allocate TensorRT RVC host input 'pitch'")?;
-        fill_i64_tensor(&mut host_pitch, 1, "pitch")?;
-        let mut device_pitch = Tensor::<i64>::new(&device_allocator, pitch_shape.to_vec())
-            .context("failed to allocate TensorRT RVC CUDA input 'pitch'")?;
-        copy_i64_tensor_to_device(&host_pitch, &mut device_pitch, "pitch")?;
-        let mut host_pitchf = Tensor::<f32>::new(&host_input_allocator, pitch_shape.to_vec())
-            .context("failed to allocate TensorRT RVC host input 'pitchf'")?;
-        zero_f32_tensor(&mut host_pitchf, "pitchf")?;
-        let mut device_pitchf = Tensor::<f32>::new(&device_allocator, pitch_shape.to_vec())
-            .context("failed to allocate TensorRT RVC CUDA input 'pitchf'")?;
-        copy_f32_tensor_to_device(&host_pitchf, &mut device_pitchf, "pitchf")?;
+
+        let mut binding = session
+            .create_binding()
+            .context("failed to create RVC CUDA device IoBinding")?;
+        binding
+            .bind_input(names.feats.as_str(), &device_feats)
+            .context("failed to bind TensorRT RVC CUDA input 'feats'")?;
+
+        let (host_pitch, device_pitch, host_pitchf, device_pitchf) = if names.has_pitch {
+            let pitch_name = names.pitch.as_deref().unwrap();
+            let pitchf_name = names.pitchf.as_deref().unwrap();
+            let mut host_pitch = Tensor::<i64>::new(&host_input_allocator, pitch_shape.to_vec())
+                .context("failed to allocate TensorRT RVC host input 'pitch'")?;
+            fill_i64_tensor(&mut host_pitch, 1, pitch_name)?;
+            let mut device_pitch = Tensor::<i64>::new(&device_allocator, pitch_shape.to_vec())
+                .context("failed to allocate TensorRT RVC CUDA input 'pitch'")?;
+            copy_i64_tensor_to_device(&host_pitch, &mut device_pitch, pitch_name)?;
+            let mut host_pitchf = Tensor::<f32>::new(&host_input_allocator, pitch_shape.to_vec())
+                .context("failed to allocate TensorRT RVC host input 'pitchf'")?;
+            zero_f32_tensor(&mut host_pitchf, pitchf_name)?;
+            let mut device_pitchf = Tensor::<f32>::new(&device_allocator, pitch_shape.to_vec())
+                .context("failed to allocate TensorRT RVC CUDA input 'pitchf'")?;
+            copy_f32_tensor_to_device(&host_pitchf, &mut device_pitchf, pitchf_name)?;
+            binding
+                .bind_input(pitch_name, &device_pitch)
+                .context("failed to bind TensorRT RVC CUDA input 'pitch'")?;
+            binding
+                .bind_input(pitchf_name, &device_pitchf)
+                .context("failed to bind TensorRT RVC CUDA input 'pitchf'")?;
+            (Some(host_pitch), Some(device_pitch), Some(host_pitchf), Some(device_pitchf))
+        } else {
+            (None, None, None, None)
+        };
+
         let mut host_p_len = Tensor::<i64>::new(&host_input_allocator, vec![1usize])
             .context("failed to allocate TensorRT RVC host input 'p_len'")?;
         write_scalar_i64_tensor(&mut host_p_len, frame_len, "p_len")?;
@@ -988,18 +1019,6 @@ impl RvcTensorRtGraphBinding {
             .context("failed to allocate TensorRT RVC CUDA output 'audio'")?;
         let host_output = Tensor::<f32>::new(&host_output_allocator, output_shape.to_vec())
             .context("failed to allocate TensorRT RVC host output 'audio'")?;
-        let mut binding = session
-            .create_binding()
-            .context("failed to create RVC CUDA device IoBinding")?;
-        binding
-            .bind_input(names.feats.as_str(), &device_feats)
-            .context("failed to bind TensorRT RVC CUDA input 'feats'")?;
-        binding
-            .bind_input(names.pitch.as_str(), &device_pitch)
-            .context("failed to bind TensorRT RVC CUDA input 'pitch'")?;
-        binding
-            .bind_input(names.pitchf.as_str(), &device_pitchf)
-            .context("failed to bind TensorRT RVC CUDA input 'pitchf'")?;
         binding
             .bind_input(names.p_len.as_str(), &device_p_len)
             .context("failed to bind TensorRT RVC CUDA input 'p_len'")?;
@@ -1629,5 +1648,34 @@ mod tests {
     #[test]
     fn derive_rvc_feature_len_rejects_zero_frames() {
         assert!(derive_rvc_feature_len(0, 0, 48_000).is_err());
+    }
+
+    #[test]
+    fn rvc_profile_for_f0_enabled_model_includes_pitch_inputs() {
+        let names = RvcIoNames::canonical();
+        let shape = TensorRtInputShape::rvc(100, 768, &names);
+        assert_eq!(shape.fixed_inputs.len(), 3);
+        assert_eq!(shape.fixed_input_dims("feats").unwrap(), &[1, 100, 768]);
+        assert_eq!(shape.fixed_input_dims("pitch").unwrap(), &[1, 100]);
+        assert_eq!(shape.fixed_input_dims("pitchf").unwrap(), &[1, 100]);
+    }
+
+    #[test]
+    fn rvc_profile_for_f0_disabled_model_omits_pitch_inputs() {
+        let names = RvcIoNames {
+            feats: "feats".to_string(),
+            p_len: "p_len".to_string(),
+            pitch: None,
+            pitchf: None,
+            sid: "sid".to_string(),
+            audio: "audio".to_string(),
+            rnd: None,
+            has_pitch: false,
+        };
+        let shape = TensorRtInputShape::rvc(100, 768, &names);
+        assert_eq!(shape.fixed_inputs.len(), 1);
+        assert_eq!(shape.fixed_input_dims("feats").unwrap(), &[1, 100, 768]);
+        assert!(shape.fixed_input_dims("pitch").is_err());
+        assert!(shape.fixed_input_dims("pitchf").is_err());
     }
 }

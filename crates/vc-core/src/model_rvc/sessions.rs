@@ -880,10 +880,12 @@ impl RvcModelSession {
             let mut required_inputs = vec![
                 io_names.feats.as_str(),
                 io_names.p_len.as_str(),
-                io_names.pitch.as_str(),
-                io_names.pitchf.as_str(),
                 io_names.sid.as_str(),
             ];
+            if io_names.has_pitch {
+                required_inputs.push(io_names.pitch.as_deref().unwrap());
+                required_inputs.push(io_names.pitchf.as_deref().unwrap());
+            }
             if let Some(rnd) = io_names.rnd.as_ref() {
                 required_inputs.push(rnd.name.as_str());
             }
@@ -893,7 +895,7 @@ impl RvcModelSession {
                 Some(channels) => channels,
                 None => io.feat_channels(&io_names.feats)?,
             };
-            io.validate_rvc_metadata()?;
+            io.validate_rvc_metadata(&io_names)?;
             let session = load_session(
                 path,
                 provider,
@@ -970,18 +972,20 @@ impl RvcModelSession {
                 &feats_shape_usize,
             )?;
             let pitch_shape = [1usize, feature_len];
-            validate_tensorrt_input_shape(
-                self.provider,
-                self.tensor_rt_profile.as_ref(),
-                self.io_names.pitch.as_str(),
-                &pitch_shape,
-            )?;
-            validate_tensorrt_input_shape(
-                self.provider,
-                self.tensor_rt_profile.as_ref(),
-                self.io_names.pitchf.as_str(),
-                &pitch_shape,
-            )?;
+            if self.io_names.has_pitch {
+                validate_tensorrt_input_shape(
+                    self.provider,
+                    self.tensor_rt_profile.as_ref(),
+                    self.io_names.pitch.as_deref().unwrap(),
+                    &pitch_shape,
+                )?;
+                validate_tensorrt_input_shape(
+                    self.provider,
+                    self.tensor_rt_profile.as_ref(),
+                    self.io_names.pitchf.as_deref().unwrap(),
+                    &pitch_shape,
+                )?;
+            }
             let feats_len = feature_len
                 .checked_mul(
                     usize::try_from(feature_channels).context("invalid RVC channel count")?,
@@ -989,8 +993,6 @@ impl RvcModelSession {
                 .context("RVC warmup feats input length overflow")?;
             let feats = Tensor::from_array((feats_shape.clone(), vec![0.0f32; feats_len]))?;
             let p_len = Tensor::from_array(([1usize], vec![feature_len as i64]))?;
-            let pitch = Tensor::from_array((pitch_shape, vec![1i64; feature_len]))?;
-            let pitchf = Tensor::from_array((pitch_shape, vec![0.0f32; feature_len]))?;
             let sid = Tensor::from_array(([1usize], vec![speaker_id]))?;
             // Latent noise (when this export takes it): warmup only learns the
             // output shape, so zeros suffice — the per-chunk path feeds real noise.
@@ -1014,23 +1016,44 @@ impl RvcModelSession {
                 .session
                 .as_mut()
                 .ok_or_else(|| anyhow!("RVC ORT session is not initialized"))?;
-            let outputs = if let Some((rnd_name, rnd)) = rnd {
-                session.run(ort::inputs![
-                    names.feats.as_str() => feats,
-                    names.p_len.as_str() => p_len,
-                    names.pitch.as_str() => pitch,
-                    names.pitchf.as_str() => pitchf,
-                    names.sid.as_str() => sid,
-                    rnd_name => rnd,
-                ])?
+            let outputs = if names.has_pitch {
+                let pitch = Tensor::from_array((pitch_shape, vec![1i64; feature_len]))?;
+                let pitchf = Tensor::from_array((pitch_shape, vec![0.0f32; feature_len]))?;
+                let pitch_name = names.pitch.as_deref().unwrap();
+                let pitchf_name = names.pitchf.as_deref().unwrap();
+                if let Some((rnd_name, rnd)) = rnd {
+                    session.run(ort::inputs![
+                        names.feats.as_str() => feats,
+                        names.p_len.as_str() => p_len,
+                        pitch_name => pitch,
+                        pitchf_name => pitchf,
+                        names.sid.as_str() => sid,
+                        rnd_name => rnd,
+                    ])?
+                } else {
+                    session.run(ort::inputs![
+                        names.feats.as_str() => feats,
+                        names.p_len.as_str() => p_len,
+                        pitch_name => pitch,
+                        pitchf_name => pitchf,
+                        names.sid.as_str() => sid,
+                    ])?
+                }
             } else {
-                session.run(ort::inputs![
-                    names.feats.as_str() => feats,
-                    names.p_len.as_str() => p_len,
-                    names.pitch.as_str() => pitch,
-                    names.pitchf.as_str() => pitchf,
-                    names.sid.as_str() => sid,
-                ])?
+                if let Some((rnd_name, rnd)) = rnd {
+                    session.run(ort::inputs![
+                        names.feats.as_str() => feats,
+                        names.p_len.as_str() => p_len,
+                        names.sid.as_str() => sid,
+                        rnd_name => rnd,
+                    ])?
+                } else {
+                    session.run(ort::inputs![
+                        names.feats.as_str() => feats,
+                        names.p_len.as_str() => p_len,
+                        names.sid.as_str() => sid,
+                    ])?
+                }
             };
             debug!(
                 "rvc warmup session.run backend={} feats_shape={} pitch_shape={} elapsed_us={}",
@@ -1064,11 +1087,11 @@ impl RvcModelSession {
             .as_ref()
             .ok_or_else(|| anyhow!("RVC IoBinding requires a fixed-shape profile"))?;
         let feats_shape = profile.fixed_input_dims(&self.io_names.feats)?;
-        let pitch_shape = profile.fixed_input_dims(&self.io_names.pitch)?;
-        let frame_len = pitch_shape
+        let frame_len = feats_shape
             .get(1)
             .copied()
-            .ok_or_else(|| anyhow!("TensorRT RVC pitch profile must be rank-2"))?;
+            .ok_or_else(|| anyhow!("TensorRT RVC feats profile must be rank-3"))?;
+        let pitch_shape = vec![1usize, frame_len];
         let output_shape = i64_shape_to_usize(output_shape, "rvc output")?;
         let binding = match self.tensor_rt_run_mode {
             TensorRtRunMode::PinnedCpu => {
@@ -1077,7 +1100,7 @@ impl RvcModelSession {
                         .as_ref()
                         .ok_or_else(|| anyhow!("RVC ORT session is not initialized"))?,
                     feats_shape,
-                    pitch_shape,
+                    &pitch_shape,
                     &output_shape,
                     frame_len as i64,
                     speaker_id,
@@ -1093,7 +1116,7 @@ impl RvcModelSession {
                 let mut binding = RvcTensorRtGraphBinding::new(
                     session,
                     feats_shape,
-                    pitch_shape,
+                    &pitch_shape,
                     &output_shape,
                     frame_len as i64,
                     speaker_id,
@@ -1109,15 +1132,13 @@ impl RvcModelSession {
             }
         };
         info!(
-            "GPU IoBinding enabled backend={} model_role={} mode={} cuda_graph={} device_io={} inputs=feats:{},pitch:{},pitchf:{},p_len:1,sid:1 output=audio output_shape={} host_input_memory=CUDA_PINNED/CPUInput host_output_memory=CUDA_PINNED/CPUOutput bound_input_memory={} bound_output_memory={}",
+            "GPU IoBinding enabled backend={} model_role={} mode={} cuda_graph={} device_io={} inputs=feats:{} output=audio output_shape={} host_input_memory=CUDA_PINNED/CPUInput host_output_memory=CUDA_PINNED/CPUOutput bound_input_memory={} bound_output_memory={}",
             self.provider.label(),
             ModelRole::Rvc.label(),
             self.tensor_rt_run_mode.label(),
             self.tensor_rt_run_mode.cuda_graph(),
             self.tensor_rt_run_mode.device_io(),
             format_usize_shape(feats_shape),
-            format_usize_shape(pitch_shape),
-            format_usize_shape(pitch_shape),
             format_usize_shape(&output_shape),
             self.tensor_rt_run_mode.bound_input_memory(),
             self.tensor_rt_run_mode.bound_output_memory()
@@ -1148,11 +1169,9 @@ impl RvcModelSession {
             self.io_names.audio.as_str(),
         )?;
         info!(
-            "CPU output IoBinding enabled model_role={} inputs=feats:{},pitch:{},pitchf:{} output=audio output_shape={}",
+            "CPU output IoBinding enabled model_role={} inputs=feats:{} output=audio output_shape={}",
             ModelRole::Rvc.label(),
             format_usize_shape(feats_shape),
-            format_usize_shape(pitch_shape),
-            format_usize_shape(pitch_shape),
             format_usize_shape(output_shape)
         );
         self.cpu_output_binding = Some(binding);
@@ -1180,18 +1199,34 @@ impl RvcModelSession {
             &feats_shape_usize,
         )?;
         let pitch_shape = [1usize, frame_len];
-        validate_tensorrt_input_shape(
-            self.provider,
-            self.tensor_rt_profile.as_ref(),
-            self.io_names.pitch.as_str(),
-            &pitch_shape,
-        )?;
-        validate_tensorrt_input_shape(
-            self.provider,
-            self.tensor_rt_profile.as_ref(),
-            self.io_names.pitchf.as_str(),
-            &pitch_shape,
-        )?;
+        if self.io_names.has_pitch {
+            let pitch_name = self.io_names.pitch.as_deref().unwrap();
+            let pitchf_name = self.io_names.pitchf.as_deref().unwrap();
+            validate_tensorrt_input_shape(
+                self.provider,
+                self.tensor_rt_profile.as_ref(),
+                pitch_name,
+                &pitch_shape,
+            )?;
+            validate_tensorrt_input_shape(
+                self.provider,
+                self.tensor_rt_profile.as_ref(),
+                pitchf_name,
+                &pitch_shape,
+            )?;
+            if pitch.len() != frame_len || pitchf.len() != frame_len {
+                bail!(
+                    "RVC pitch length mismatch for F0-enabled model: pitch={}, pitchf={}, expected={}",
+                    pitch.len(),
+                    pitchf.len(),
+                    frame_len
+                );
+            }
+        } else {
+            if !pitch.is_empty() || !pitchf.is_empty() {
+                bail!("pitch inputs must be empty for F0-disabled model");
+            }
+        }
         if let Some(native) = self.native_rvc.as_mut() {
             // The native TensorRT FFI still returns an owned Vec; copy it into the
             // caller buffer so the reuse contract holds for the ORT paths below.
@@ -1269,8 +1304,6 @@ impl RvcModelSession {
         };
         let feats = TensorRef::from_array_view((feats_shape, feats))?;
         let p_len = TensorRef::from_array_view(([1usize], p_len_value.as_slice()))?;
-        let pitch = TensorRef::from_array_view((*pitch_shape, pitch))?;
-        let pitchf = TensorRef::from_array_view((*pitch_shape, pitchf))?;
         let sid = TensorRef::from_array_view(([1usize], sid_value.as_slice()))?;
         let names = &self.io_names;
         let rnd_state = self.rnd.as_ref();
@@ -1287,23 +1320,46 @@ impl RvcModelSession {
         };
         let output_shape = {
             let run_start = Instant::now();
-            let outputs = if let Some((rnd_name, rnd)) = rnd {
-                session.run(ort::inputs![
-                    names.feats.as_str() => feats,
-                    names.p_len.as_str() => p_len,
-                    names.pitch.as_str() => pitch,
-                    names.pitchf.as_str() => pitchf,
-                    names.sid.as_str() => sid,
-                    rnd_name => rnd,
-                ])?
+            // Branch on has_pitch: F0-disabled models do not have pitch/pitchf
+            // inputs in the ONNX graph, so we must not pass them to session.run.
+            let outputs = if names.has_pitch {
+                let pitch = TensorRef::from_array_view((*pitch_shape, pitch))?;
+                let pitchf = TensorRef::from_array_view((*pitch_shape, pitchf))?;
+                let pitch_name = names.pitch.as_deref().unwrap();
+                let pitchf_name = names.pitchf.as_deref().unwrap();
+                if let Some((rnd_name, rnd)) = rnd {
+                    session.run(ort::inputs![
+                        names.feats.as_str() => feats,
+                        names.p_len.as_str() => p_len,
+                        pitch_name => pitch,
+                        pitchf_name => pitchf,
+                        names.sid.as_str() => sid,
+                        rnd_name => rnd,
+                    ])?
+                } else {
+                    session.run(ort::inputs![
+                        names.feats.as_str() => feats,
+                        names.p_len.as_str() => p_len,
+                        pitch_name => pitch,
+                        pitchf_name => pitchf,
+                        names.sid.as_str() => sid,
+                    ])?
+                }
             } else {
-                session.run(ort::inputs![
-                    names.feats.as_str() => feats,
-                    names.p_len.as_str() => p_len,
-                    names.pitch.as_str() => pitch,
-                    names.pitchf.as_str() => pitchf,
-                    names.sid.as_str() => sid,
-                ])?
+                if let Some((rnd_name, rnd)) = rnd {
+                    session.run(ort::inputs![
+                        names.feats.as_str() => feats,
+                        names.p_len.as_str() => p_len,
+                        names.sid.as_str() => sid,
+                        rnd_name => rnd,
+                    ])?
+                } else {
+                    session.run(ort::inputs![
+                        names.feats.as_str() => feats,
+                        names.p_len.as_str() => p_len,
+                        names.sid.as_str() => sid,
+                    ])?
+                }
             };
             debug!(
                 "rvc session.run backend={} feats_shape={} pitch_shape={} elapsed_us={}",
@@ -1351,8 +1407,6 @@ impl RvcModelSession {
         };
         let feats = TensorRef::from_array_view((feats_shape, feats))?;
         let p_len = TensorRef::from_array_view(([1usize], p_len_value.as_slice()))?;
-        let pitch = TensorRef::from_array_view((*pitch_shape, pitch))?;
-        let pitchf = TensorRef::from_array_view((*pitch_shape, pitchf))?;
         let sid = TensorRef::from_array_view(([1usize], sid_value.as_slice()))?;
         let provider = self.provider;
         let names = &self.io_names;
@@ -1385,14 +1439,20 @@ impl RvcModelSession {
                 .binding
                 .bind_input(names.p_len.as_str(), &p_len)
                 .context("failed to bind CPU RVC input 'p_len'")?;
-            binding
-                .binding
-                .bind_input(names.pitch.as_str(), &pitch)
-                .context("failed to bind CPU RVC input 'pitch'")?;
-            binding
-                .binding
-                .bind_input(names.pitchf.as_str(), &pitchf)
-                .context("failed to bind CPU RVC input 'pitchf'")?;
+            // Only bind pitch/pitchf when the model has F0 inputs; F0-disabled
+            // models do not have these tensors in the graph.
+            if names.has_pitch {
+                let pitch = TensorRef::from_array_view((*pitch_shape, pitch))?;
+                let pitchf = TensorRef::from_array_view((*pitch_shape, pitchf))?;
+                binding
+                    .binding
+                    .bind_input(names.pitch.as_deref().unwrap(), &pitch)
+                    .context("failed to bind CPU RVC input 'pitch'")?;
+                binding
+                    .binding
+                    .bind_input(names.pitchf.as_deref().unwrap(), &pitchf)
+                    .context("failed to bind CPU RVC input 'pitchf'")?;
+            }
             binding
                 .binding
                 .bind_input(names.sid.as_str(), &sid)
@@ -1456,21 +1516,29 @@ impl RvcModelSession {
         match binding {
             RvcTensorRtBinding::Pinned(binding) => {
                 copy_f32_tensor(&mut binding.feats, feats, "feats")?;
-                copy_i64_tensor(&mut binding.pitch, pitch, "pitch")?;
-                copy_f32_tensor(&mut binding.pitchf, pitchf, "pitchf")?;
+                if let (Some(pitch_tensor), Some(pitchf_tensor)) =
+                    (binding.pitch.as_mut(), binding.pitchf.as_mut())
+                {
+                    copy_i64_tensor(pitch_tensor, pitch, "pitch")?;
+                    copy_f32_tensor(pitchf_tensor, pitchf, "pitchf")?;
+                }
                 binding.bind_fixed_scalars_if_changed(frame_len as i64, speaker_id)?;
                 binding
                     .binding
                     .bind_input(binding.names.feats.as_str(), &binding.feats)
                     .context("failed to bind TensorRT RVC input 'feats'")?;
-                binding
-                    .binding
-                    .bind_input(binding.names.pitch.as_str(), &binding.pitch)
-                    .context("failed to bind TensorRT RVC input 'pitch'")?;
-                binding
-                    .binding
-                    .bind_input(binding.names.pitchf.as_str(), &binding.pitchf)
-                    .context("failed to bind TensorRT RVC input 'pitchf'")?;
+                if let (Some(pitch_tensor), Some(pitchf_tensor)) =
+                    (binding.pitch.as_ref(), binding.pitchf.as_ref())
+                {
+                    binding
+                        .binding
+                        .bind_input(binding.names.pitch.as_deref().unwrap(), pitch_tensor)
+                        .context("failed to bind TensorRT RVC input 'pitch'")?;
+                    binding
+                        .binding
+                        .bind_input(binding.names.pitchf.as_deref().unwrap(), pitchf_tensor)
+                        .context("failed to bind TensorRT RVC input 'pitchf'")?;
+                }
                 // Latent noise: stage fresh N(0,1) into the pinned buffer and
                 // re-bind it (the pinned path copies inputs at bind time).
                 if let Some(rnd_tensor) = binding.rnd.as_mut() {
@@ -1521,15 +1589,18 @@ impl RvcModelSession {
             RvcTensorRtBinding::CudaGraph(binding) => {
                 let h2d_start = Instant::now();
                 copy_f32_tensor(&mut binding.host_feats, feats, "feats")?;
-                copy_i64_tensor(&mut binding.host_pitch, pitch, "pitch")?;
-                copy_f32_tensor(&mut binding.host_pitchf, pitchf, "pitchf")?;
                 copy_f32_tensor_to_device(&binding.host_feats, &mut binding.device_feats, "feats")?;
-                copy_i64_tensor_to_device(&binding.host_pitch, &mut binding.device_pitch, "pitch")?;
-                copy_f32_tensor_to_device(
-                    &binding.host_pitchf,
-                    &mut binding.device_pitchf,
-                    "pitchf",
-                )?;
+                if let (Some(host_pitch), Some(device_pitch), Some(host_pitchf), Some(device_pitchf)) = (
+                    binding.host_pitch.as_mut(),
+                    binding.device_pitch.as_mut(),
+                    binding.host_pitchf.as_mut(),
+                    binding.device_pitchf.as_mut(),
+                ) {
+                    copy_i64_tensor(host_pitch, pitch, "pitch")?;
+                    copy_f32_tensor(host_pitchf, pitchf, "pitchf")?;
+                    copy_i64_tensor_to_device(host_pitch, device_pitch, "pitch")?;
+                    copy_f32_tensor_to_device(host_pitchf, device_pitchf, "pitchf")?;
+                }
                 // Latent noise: stage fresh N(0,1) into host_rnd, then copy into
                 // the already-bound device_rnd (its address stays stable for the
                 // captured graph; only its contents change).

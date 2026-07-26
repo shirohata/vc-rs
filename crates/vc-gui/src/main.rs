@@ -487,6 +487,26 @@ impl eframe::App for VcGui {
         egui::ScrollArea::vertical().show(ui, |ui| {
             let mut changed = false;
             ui.heading("Models");
+            let rvc_info = if !self.settings.model.trim().is_empty() {
+                vc_core::inspect_rvc_model(PathBuf::from(&self.settings.model).as_path()).ok()
+            } else {
+                None
+            };
+            let is_f0_disabled = rvc_info.as_ref().map_or(false, |info| !info.has_pitch);
+            let is_f0_enabled = rvc_info.as_ref().map_or(false, |info| info.has_pitch);
+
+            if is_f0_enabled {
+                ui.label(
+                    egui::RichText::new("✔ RVC Model: F0 Enabled (RMVPE pitch guidance required)")
+                        .color(egui::Color32::from_rgb(100, 220, 100)),
+                );
+            } else if is_f0_disabled {
+                ui.label(
+                    egui::RichText::new("ℹ RVC Model: F0 Disabled (Speech / pitch-less; RMVPE optional)")
+                        .color(egui::Color32::from_rgb(100, 180, 255)),
+                );
+            }
+
             let (path_changed, browse_clicked) =
                 model_path_control(ui, "RVC model", &mut self.settings.model);
             changed |= path_changed;
@@ -499,8 +519,17 @@ impl eframe::App for VcGui {
             if browse_clicked {
                 self.browse_into(ModelKind::Embedder);
             }
+
+            let f0_label = if is_f0_enabled {
+                "F0 model (RMVPE) *Required"
+            } else if is_f0_disabled {
+                "F0 model (RMVPE) (Optional)"
+            } else {
+                "F0 model (RMVPE)"
+            };
+
             let (path_changed, browse_clicked) =
-                model_path_control(ui, "F0 model", &mut self.settings.f0_model);
+                model_path_control(ui, f0_label, &mut self.settings.f0_model);
             changed |= path_changed;
             if browse_clicked {
                 self.browse_into(ModelKind::F0);
@@ -610,12 +639,21 @@ impl eframe::App for VcGui {
 
             ui.separator();
             ui.heading("Live parameters");
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut self.settings.pitch_shift, -24.0..=24.0)
-                        .text("Pitch shift"),
-                )
-                .changed();
+            if is_f0_disabled {
+                ui.add_enabled_ui(false, |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut self.settings.pitch_shift, -24.0..=24.0)
+                            .text("Pitch shift (N/A for F0-disabled model)"),
+                    );
+                });
+            } else {
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.settings.pitch_shift, -24.0..=24.0)
+                            .text("Pitch shift"),
+                    )
+                    .changed();
+            }
             changed |= ui
                 .add(egui::Slider::new(&mut self.settings.speaker_id, 0..=255).text("Speaker ID"))
                 .changed();

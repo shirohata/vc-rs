@@ -331,7 +331,7 @@ pub struct WavArgs {
     #[arg(long)]
     pub embedder_output: Option<String>,
     #[arg(long)]
-    pub f0_model: PathBuf,
+    pub f0_model: Option<PathBuf>,
     #[arg(long)]
     pub input: PathBuf,
     #[arg(long)]

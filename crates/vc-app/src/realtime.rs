@@ -172,7 +172,18 @@ impl Default for RealtimeConfig {
 
 impl RealtimeConfig {
     fn has_complete_model_set(&self) -> bool {
-        self.model.is_some() && self.embedder.is_some() && self.f0_model.is_some()
+        let Some(model_path) = self.model.as_ref() else {
+            return false;
+        };
+        if self.embedder.is_none() {
+            return false;
+        }
+        if let Ok(info) = vc_core::inspect_rvc_model(model_path) {
+            if info.has_pitch && self.f0_model.is_none() {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -203,10 +214,17 @@ impl RealtimeConfig {
         validate_unit_interval("noise gate floor", self.noise_gate_shaping.floor)?;
         validate_non_negative_f32("target output RMS", self.output_dynamics.target_output_rms)?;
         validate_non_negative_f32("max output gain", self.output_dynamics.max_output_gain)?;
-        if !self.passthrough
-            && (self.model.is_none() || self.embedder.is_none() || self.f0_model.is_none())
-        {
-            bail!("model, embedder, and F0 model are required");
+        if !self.passthrough {
+            if self.model.is_none() || self.embedder.is_none() {
+                bail!("RVC model and embedder are required");
+            }
+            if let Some(model_path) = self.model.as_ref() {
+                if let Ok(info) = vc_core::inspect_rvc_model(model_path) {
+                    if info.has_pitch && self.f0_model.is_none() {
+                        bail!("F0-enabled RVC model requires an F0 model (RMVPE)");
+                    }
+                }
+            }
         }
         if self.denoiser_mode == DenoiserMode::Gtcrn && self.gtcrn_model_dir.is_none() {
             bail!("GTCRN denoiser requires a model directory (gtcrn_model_dir)");
@@ -239,7 +257,7 @@ impl RealtimeConfig {
             model: self.model.as_ref().expect("validated"),
             embedder: self.embedder.as_ref().expect("validated"),
             embedder_output: self.embedder_output.as_deref(),
-            f0_model: self.f0_model.as_ref().expect("validated"),
+            f0_model: self.f0_model.as_deref(),
             provider: self.provider,
             gpu_priority: self.gpu_priority,
             gpu_device_id: self.gpu_device_id,
@@ -273,6 +291,7 @@ struct AtomicLiveParams {
     output_gain: AtomicU32,
     noise_gate_enabled: AtomicBool,
     noise_gate_threshold: AtomicU32,
+    auto_predict_f0: AtomicBool,
 }
 
 impl AtomicLiveParams {
@@ -294,6 +313,8 @@ impl AtomicLiveParams {
             .store(value.noise_gate_enabled, Ordering::Relaxed);
         self.noise_gate_threshold
             .store(value.noise_gate_threshold.to_bits(), Ordering::Relaxed);
+        self.auto_predict_f0
+            .store(value.auto_predict_f0, Ordering::Relaxed);
     }
 
     fn load(&self) -> LiveParams {
@@ -304,6 +325,7 @@ impl AtomicLiveParams {
             output_gain: f32::from_bits(self.output_gain.load(Ordering::Relaxed)),
             noise_gate_enabled: self.noise_gate_enabled.load(Ordering::Relaxed),
             noise_gate_threshold: f32::from_bits(self.noise_gate_threshold.load(Ordering::Relaxed)),
+            auto_predict_f0: self.auto_predict_f0.load(Ordering::Relaxed),
         }
     }
 }
@@ -1303,6 +1325,7 @@ mod tests {
             output_gain: 2.0,
             noise_gate_enabled: true,
             noise_gate_threshold: 0.025,
+            auto_predict_f0: true,
         };
         let atomic = AtomicLiveParams::new(params);
         let out = atomic.load();
@@ -1312,6 +1335,7 @@ mod tests {
         assert_eq!(out.output_gain, params.output_gain);
         assert_eq!(out.noise_gate_enabled, params.noise_gate_enabled);
         assert_eq!(out.noise_gate_threshold, params.noise_gate_threshold);
+        assert_eq!(out.auto_predict_f0, params.auto_predict_f0);
     }
 
     #[test]

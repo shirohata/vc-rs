@@ -91,7 +91,7 @@ fn build_input_denoiser(config: &RvcPipelineConfig<'_>) -> InputDenoiser {
 
 pub struct RvcPipeline {
     embedder: HubertEmbedderSession,
-    pitch: RmvpePitchSession,
+    pitch: Option<RmvpePitchSession>,
     rvc: RvcModelSession,
     #[cfg(feature = "ort")]
     shared_waveform: Option<TensorRtSharedWaveform>,
@@ -99,6 +99,7 @@ pub struct RvcPipeline {
     pitch_shift: f32,
     f0_threshold: f32,
     silence_threshold: f32,
+    pub has_pitch: bool,
     input_gain: f32,
     // Input noise reduction. `input_denoiser` is the active stage (Off when
     // disabled); the remaining fields let `set_noise_gate` rebuild the gate
@@ -203,13 +204,8 @@ impl Default for NoiseGateShaping {
 
 /// Static (load-time) F0 configuration.
 ///
-/// Same grouping rationale as [`OutputDynamicsConfig`]: these knobs travel
-/// together from every front-end through `RealtimeConfig` into
-/// `RvcPipelineConfig`. `f0_postprocess` is plumbed but inert by default
-/// (`F0PostprocessConfig::default()` has `enabled: false`); exposing it to the
-/// front-ends is a separate, behaviour-changing task. Keeping it in this struct
-/// means that wiring becomes "fill in a field" rather than threading a new knob
-/// through every boundary.
+/// Grouped because RMVPE threshold, RMS silence threshold, and F0 postprocessing
+/// options stay wired together across front-ends.
 #[derive(Clone, Debug)]
 pub struct F0Config {
     /// RMVPE voiced/unvoiced confidence threshold.
@@ -266,7 +262,7 @@ pub struct RvcPipelineConfig<'a> {
     pub model: &'a Path,
     pub embedder: &'a Path,
     pub embedder_output: Option<&'a str>,
-    pub f0_model: &'a Path,
+    pub f0_model: Option<&'a Path>,
     pub provider: Provider,
     pub gpu_priority: super::GpuPriority,
     pub gpu_device_id: u32,
@@ -453,19 +449,26 @@ impl RvcPipeline {
             TensorRtRunMode::PinnedCpu,
             TensorRtSessionPurpose::Main,
         )?;
-        report_progress(
-            &config,
-            LoadProgress::LoadingModel {
-                role: LoadModelRole::Rmvpe,
-            },
-        );
-        let pitch = RmvpePitchSession::load(
-            config.f0_model,
-            config.provider,
-            None,
-            TensorRtRunMode::PinnedCpu,
-            TensorRtSessionPurpose::Main,
-        )?;
+        let pitch = if rvc_info.has_pitch {
+            let f0_path = config
+                .f0_model
+                .ok_or_else(|| anyhow!("F0-enabled RVC model requires an F0 model (RMVPE)"))?;
+            report_progress(
+                &config,
+                LoadProgress::LoadingModel {
+                    role: LoadModelRole::Rmvpe,
+                },
+            );
+            Some(RmvpePitchSession::load(
+                f0_path,
+                config.provider,
+                None,
+                TensorRtRunMode::PinnedCpu,
+                TensorRtSessionPurpose::Main,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             embedder,
             pitch,
@@ -476,6 +479,7 @@ impl RvcPipeline {
             pitch_shift: config.pitch_shift,
             f0_threshold: config.f0.f0_threshold,
             silence_threshold: config.f0.silence_threshold,
+            has_pitch: rvc_info.has_pitch,
             input_gain: config.input_gain,
             input_denoiser: build_input_denoiser(&config),
             noise_gate_threshold: config.noise_gate_threshold,
@@ -561,7 +565,7 @@ impl RvcPipeline {
             if provider_needs_fixed_shape_profile(config.provider) {
                 (
                     Some(tensor_rt_model_cache_key(config.embedder)?),
-                    Some(tensor_rt_model_cache_key(config.f0_model)?),
+                    config.f0_model.map(tensor_rt_model_cache_key).transpose()?,
                     Some(tensor_rt_model_cache_key(config.model)?),
                 )
             } else {
@@ -644,76 +648,38 @@ impl RvcPipeline {
                 rvc_profile.profile_shapes
             );
 
-                report_progress(
-                    &config,
-                    LoadProgress::LoadingModel {
-                        role: LoadModelRole::Rmvpe,
-                    },
-                );
-                let mut pitch_probe = RmvpePitchSession::load(
-                    config.f0_model,
-                    config.provider,
-                    Some(rmvpe_profile.clone()),
-                    TensorRtRunMode::PinnedCpu,
-                    TensorRtSessionPurpose::Probe,
-                )?;
-                let rmvpe_output_shape = pitch_probe
-                    .warmup_output_shape(rmvpe_input_samples_16k, config.f0.f0_threshold)?;
-                drop(pitch_probe);
-
-                report_progress(
-                    &config,
-                    LoadProgress::LoadingModel {
-                        role: LoadModelRole::Rvc,
-                    },
-                );
-                let mut rvc_probe = RvcModelSession::load(
-                    config.model,
-                    config.provider,
-                    Some(rvc_profile.clone()),
-                    Some(rvc_info.expected_feat_channels),
-                    TensorRtRunMode::PinnedCpu,
-                    TensorRtSessionPurpose::Probe,
-                    rvc_info.io_names.clone(),
-                )?;
-                let rvc_output_shape = rvc_probe.warmup_output_shape(
-                    feature_len,
-                    rvc_info.expected_feat_channels,
-                    config.speaker_id,
-                )?;
-                drop(rvc_probe);
-
-                let mut embedder = HubertEmbedderSession::load(
-                    config.embedder,
-                    config.provider,
-                    expected_feat_channels,
-                    config.embedder_output,
-                    Some(contentvec_profile),
-                    tensor_rt_run_mode,
-                    TensorRtSessionPurpose::Final,
-                )?;
-                shared_waveform = if tensor_rt_run_mode.device_io() {
-                    Some(TensorRtSharedWaveform::new(
-                        &embedder.session,
-                        &shared_waveform_shape,
-                        gpu_device_id,
-                    )?)
+                let pitch = if rvc_info.has_pitch {
+                    let f0_path = config
+                        .f0_model
+                        .ok_or_else(|| anyhow!("F0-enabled RVC model requires an F0 model (RMVPE)"))?;
+                    report_progress(
+                        &config,
+                        LoadProgress::LoadingModel {
+                            role: LoadModelRole::Rmvpe,
+                        },
+                    );
+                    let mut pitch_probe = RmvpePitchSession::load(
+                        f0_path,
+                        config.provider,
+                        Some(rmvpe_profile.clone()),
+                        TensorRtRunMode::PinnedCpu,
+                        TensorRtSessionPurpose::Probe,
+                    )?;
+                    let rmvpe_output_shape = pitch_probe
+                        .warmup_output_shape(rmvpe_input_samples_16k, config.f0.f0_threshold)?;
+                    drop(pitch_probe);
+                    let mut pitch = RmvpePitchSession::load(
+                        f0_path,
+                        config.provider,
+                        Some(rmvpe_profile),
+                        tensor_rt_run_mode,
+                        TensorRtSessionPurpose::Final,
+                    )?;
+                    pitch.enable_tensorrt_binding(&rmvpe_output_shape, config.f0.f0_threshold, None)?;
+                    Some(pitch)
                 } else {
                     None
                 };
-                embedder.enable_tensorrt_binding(
-                    &warmup.contentvec_output_shape,
-                    shared_waveform.as_ref(),
-                )?;
-
-                let mut pitch = RmvpePitchSession::load(
-                    config.f0_model,
-                    config.provider,
-                    Some(rmvpe_profile),
-                    tensor_rt_run_mode,
-                    TensorRtSessionPurpose::Final,
-                )?;
-                pitch.enable_tensorrt_binding(&rmvpe_output_shape, config.f0.f0_threshold, None)?;
 
                 let mut rvc = RvcModelSession::load(
                     config.model,
@@ -791,15 +757,23 @@ impl RvcPipeline {
                 config.speaker_id,
             )?;
 
-            report_native_load_progress(&config, &rmvpe_profile, LoadModelRole::Rmvpe);
-            let mut pitch = RmvpePitchSession::load(
-                config.f0_model,
-                config.provider,
-                Some(rmvpe_profile),
-                tensor_rt_run_mode,
-                TensorRtSessionPurpose::Final,
-            )?;
-            pitch.warmup_output_shape(rmvpe_input_samples_16k, config.f0.f0_threshold)?;
+            let pitch = if rvc_info.has_pitch {
+                let f0_path = config
+                    .f0_model
+                    .ok_or_else(|| anyhow!("F0-enabled RVC model requires an F0 model (RMVPE)"))?;
+                report_native_load_progress(&config, &rmvpe_profile, LoadModelRole::Rmvpe);
+                let mut pitch = RmvpePitchSession::load(
+                    f0_path,
+                    config.provider,
+                    Some(rmvpe_profile),
+                    tensor_rt_run_mode,
+                    TensorRtSessionPurpose::Final,
+                )?;
+                pitch.warmup_output_shape(rmvpe_input_samples_16k, config.f0.f0_threshold)?;
+                Some(pitch)
+            } else {
+                None
+            };
 
             (embedder, pitch, rvc)
         } else {
@@ -869,22 +843,30 @@ impl RvcPipeline {
                 rvc_profile.profile_shapes
             );
 
-                report_progress(
-                    &config,
-                    LoadProgress::LoadingModel {
-                        role: LoadModelRole::Rmvpe,
-                    },
-                );
-                let mut pitch = RmvpePitchSession::load(
-                    config.f0_model,
-                    config.provider,
-                    Some(rmvpe_profile),
-                    tensor_rt_run_mode,
-                    TensorRtSessionPurpose::Final,
-                )?;
-                let rmvpe_output_shape =
-                    pitch.warmup_output_shape(rmvpe_input_samples_16k, config.f0.f0_threshold)?;
-                pitch.enable_tensorrt_binding(&rmvpe_output_shape, config.f0.f0_threshold, None)?;
+                let pitch = if rvc_info.has_pitch {
+                    let f0_path = config
+                        .f0_model
+                        .ok_or_else(|| anyhow!("F0-enabled RVC model requires an F0 model (RMVPE)"))?;
+                    report_progress(
+                        &config,
+                        LoadProgress::LoadingModel {
+                            role: LoadModelRole::Rmvpe,
+                        },
+                    );
+                    let mut pitch = RmvpePitchSession::load(
+                        f0_path,
+                        config.provider,
+                        Some(rmvpe_profile),
+                        tensor_rt_run_mode,
+                        TensorRtSessionPurpose::Final,
+                    )?;
+                    let rmvpe_output_shape =
+                        pitch.warmup_output_shape(rmvpe_input_samples_16k, config.f0.f0_threshold)?;
+                    pitch.enable_tensorrt_binding(&rmvpe_output_shape, config.f0.f0_threshold, None)?;
+                    Some(pitch)
+                } else {
+                    None
+                };
 
                 report_progress(
                     &config,
@@ -921,6 +903,7 @@ impl RvcPipeline {
             pitch_shift: config.pitch_shift,
             f0_threshold: config.f0.f0_threshold,
             silence_threshold: config.f0.silence_threshold,
+            has_pitch: rvc_info.has_pitch,
             input_gain: config.input_gain,
             input_denoiser: build_input_denoiser(&config),
             noise_gate_threshold: config.noise_gate_threshold,
@@ -1187,62 +1170,58 @@ impl VoiceModel for RvcPipeline {
             .context("trimmed embedder frame length does not fit in usize")?;
         // Pitch
         let pitch_start = Instant::now();
-        // Extract raw (natural) F0: pass 0.0 so RMVPE does not pre-apply pitch
-        // shift. pitch_shift is applied once in f0_postprocess after smoothing,
-        // so clamp/octave/median act on natural F0. pitchf_buffer therefore
-        // accumulates raw F0 (see the guardrail above the post-process call).
-        let audio_16k_len = self.stream_state.audio_16k_buffer.len();
-        let rmvpe_input_samples_16k = self.rmvpe_input_samples_16k.min(audio_16k_len);
-        let rmvpe_window_start_samples = audio_16k_len - rmvpe_input_samples_16k;
-        let rmvpe_audio_16k = &self.stream_state.audio_16k_buffer[rmvpe_window_start_samples..];
-        let pitchf_raw = self
-            .pitch
-            .extract(rmvpe_audio_16k, 0.0, self.f0_threshold)?;
-        let rmvpe_audio_16k_len = rmvpe_audio_16k.len();
-        let pitchf_raw_len = pitchf_raw.len();
-        self.stream_state
-            .update_pitchf_from_rmvpe_window(pitchf_raw, rmvpe_window_start_samples);
-        let pitch_frames = self.stream_state.pitchf_buffer.len();
+        if !self.has_pitch {
+            self.pitchf_postprocessed_scratch.clear();
+            self.pitch_scratch.clear();
+        } else {
+            let pitch_session = self
+                .pitch
+                .as_mut()
+                .ok_or_else(|| anyhow!("missing RMVPE pitch session for F0-enabled RVC model"))?;
+            // Extract raw (natural) F0: pass 0.0 so RMVPE does not pre-apply pitch
+            // shift. pitch_shift is applied once in f0_postprocess after smoothing,
+            // so clamp/octave/median act on natural F0. pitchf_buffer therefore
+            // accumulates raw F0 (see the guardrail above the post-process call).
+            let audio_16k_len = self.stream_state.audio_16k_buffer.len();
+            let rmvpe_input_samples_16k = self.rmvpe_input_samples_16k.min(audio_16k_len);
+            let rmvpe_window_start_samples = audio_16k_len - rmvpe_input_samples_16k;
+            let rmvpe_audio_16k = &self.stream_state.audio_16k_buffer[rmvpe_window_start_samples..];
+            let pitchf_raw = pitch_session
+                .extract(rmvpe_audio_16k, 0.0, self.f0_threshold)?;
+            let rmvpe_audio_16k_len = rmvpe_audio_16k.len();
+            let pitchf_raw_len = pitchf_raw.len();
+            self.stream_state
+                .update_pitchf_from_rmvpe_window(pitchf_raw, rmvpe_window_start_samples);
+
+            center_crop_pitchf_to_features_into(
+                &self.stream_state.pitchf_buffer,
+                feature_len_before_trim,
+                &mut self.pitchf_untrimmed_scratch,
+            );
+            align_pitchf_to_features_into(
+                &self.pitchf_untrimmed_scratch,
+                feature_len,
+                &mut self.pitchf_scratch,
+            );
+            self.f0_postprocess.process_pitchf_into(
+                &self.pitchf_scratch,
+                self.pitch_shift,
+                &mut self.pitchf_postprocessed_scratch,
+            );
+            coarse_pitch_into(&self.pitchf_postprocessed_scratch, &mut self.pitch_scratch);
+            debug!(
+                "pitch update: audio_16k_samples={}, rmvpe_input_samples={}, rmvpe_window_start_samples={}, pitchf_raw_len={}, pitchf_buffer_len={}, feature_len={}",
+                self.stream_state.audio_16k_buffer.len(),
+                rmvpe_audio_16k_len,
+                rmvpe_window_start_samples,
+                pitchf_raw_len,
+                self.stream_state.pitchf_buffer.len(),
+                feature_len,
+            );
+        }
         let pitch_time = pitch_start.elapsed();
-        // RMVPE's center-padded STFT and ContentVec's convolutional frontend do
-        // not expose the same frame count for the same waveform. First center
-        // crop to the untrimmed ContentVec grid so a 183->180 case uses
-        // pitchf[1..181], then apply the existing tail crop for silence_front.
-        center_crop_pitchf_to_features_into(
-            &self.stream_state.pitchf_buffer,
-            feature_len_before_trim,
-            &mut self.pitchf_untrimmed_scratch,
-        );
-        align_pitchf_to_features_into(
-            &self.pitchf_untrimmed_scratch,
-            feature_len,
-            &mut self.pitchf_scratch,
-        );
-        // Guardrail: pitchf_buffer / pitchf_scratch hold raw (un-transposed) F0
-        // because extract() above is called with 0.0 shift. Post-process the
-        // RVC-aligned natural F0 and apply pitch_shift exactly once at the end.
-        // Always run this, even when post-processing is disabled: the shift is
-        // applied here, so skipping it would drop pitch shift entirely.
-        // voiced_ratio and coarse_pitch_into below must use this post-processed
-        // pitchf so the RVC inputs stay consistent (island/gap edits change the
-        // voiced frame count).
-        self.f0_postprocess.process_pitchf_into(
-            &self.pitchf_scratch,
-            self.pitch_shift,
-            &mut self.pitchf_postprocessed_scratch,
-        );
         let pitchf = self.pitchf_postprocessed_scratch.as_slice();
-        debug!(
-            "pitch update: audio_16k_samples={}, rmvpe_input_samples={}, rmvpe_window_start_samples={}, pitchf_raw_len={}, pitchf_buffer_len={}, feature_len={}",
-            self.stream_state.audio_16k_buffer.len(),
-            rmvpe_audio_16k_len,
-            rmvpe_window_start_samples,
-            pitchf_raw_len,
-            self.stream_state.pitchf_buffer.len(),
-            feature_len,
-        );
         let voiced_ratio = voiced_ratio(pitchf);
-        coarse_pitch_into(pitchf, &mut self.pitch_scratch);
         let pitch = self.pitch_scratch.as_slice();
 
         if SKIP_SILENT_CHUNKS && output_silent {
@@ -1439,5 +1418,34 @@ mod progress_tests {
                 role: LoadModelRole::Rvc
             })
         );
+    }
+
+    #[test]
+    fn accepts_pipeline_config_without_f0_model() {
+        let config = RvcPipelineConfig {
+            model: Path::new("model.onnx"),
+            embedder: Path::new("embedder.onnx"),
+            embedder_output: None,
+            f0_model: None,
+            provider: Provider::Cpu,
+            gpu_priority: super::GpuPriority::Normal,
+            gpu_device_id: 0,
+            sample_rate: 44100,
+            chunk_samples: 512,
+            speaker_id: 0,
+            pitch_shift: 0.0,
+            f0: F0Config::default(),
+            input_gain: 1.0,
+            noise_gate_enabled: false,
+            noise_gate_threshold: 0.01,
+            noise_gate_shaping: NoiseGateShaping::default(),
+            output_extra_ms: 100,
+            volume_excluded_ms: 50,
+            extra_convert_ms: 100,
+            output_gain: 1.0,
+            output_dynamics: OutputDynamicsConfig::default(),
+            progress: None,
+        };
+        assert!(config.f0_model.is_none());
     }
 }

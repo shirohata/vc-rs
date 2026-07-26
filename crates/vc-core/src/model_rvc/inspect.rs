@@ -124,8 +124,8 @@ fn describe_tensor(tensor: &super::onnx_meta::TensorInfo) -> String {
     format!("{elem}[{}]", dims.join(", "))
 }
 
-pub(super) struct RvcModelInfo {
-    pub(super) expected_feat_channels: i64,
+pub struct RvcModelInfo {
+    pub expected_feat_channels: i64,
     /// Generator I/O names resolved to this model's export convention; threaded
     /// to every binding site so vcclient, RVC WebUI, and third-party converter
     /// exports all load.
@@ -134,7 +134,8 @@ pub(super) struct RvcModelInfo {
     /// recorded. `None` means unknown; the pipeline falls back to the default
     /// `RVC_SAMPLE_RATE`. Threaded so the convert/output windows are sized at the
     /// model's real rate (e.g. 32 kHz) instead of the hardcoded 48 kHz.
-    pub(super) rvc_sample_rate: Option<u32>,
+    pub rvc_sample_rate: Option<u32>,
+    pub has_pitch: bool,
 }
 
 pub(super) fn inspect_contentvec_input_name(
@@ -154,25 +155,30 @@ pub(super) fn inspect_contentvec_input_name(
     Ok(input_name)
 }
 
-pub(super) fn inspect_rvc_model(path: &Path) -> Result<RvcModelInfo> {
+pub fn inspect_rvc_model(path: &Path) -> Result<RvcModelInfo> {
     let io = read_model_io(path)?;
     let io_names = io.resolve_rvc_io_names()?;
     let expected_feat_channels = io.feat_channels(&io_names.feats)?;
-    io.validate_rvc_metadata()?;
+    io.validate_rvc_metadata(&io_names)?;
     let rvc_sample_rate = io.rvc_sample_rate();
+    let has_pitch = io_names.has_pitch;
     let rnd_desc = io_names
         .rnd
         .as_ref()
         .map(|rnd| format!("{}[1,{},frames]", rnd.name, rnd.channels))
         .unwrap_or_else(|| "none".to_string());
+    let pitch_desc = if has_pitch {
+        format!("pitch={},pitchf={}", io_names.pitch.as_deref().unwrap_or("none"), io_names.pitchf.as_deref().unwrap_or("none"))
+    } else {
+        "disabled".to_string()
+    };
     info!(
-        "inspected RVC model: {} inputs=[{},{},{},{},{}] rnd={} output={} feat_channels={} sample_rate={}",
+        "inspected RVC model: {} inputs=[{},{},{}] pitch={} rnd={} output={} feat_channels={} sample_rate={}",
         path.display(),
         io_names.feats,
         io_names.p_len,
-        io_names.pitch,
-        io_names.pitchf,
         io_names.sid,
+        pitch_desc,
         rnd_desc,
         io_names.audio,
         expected_feat_channels,
@@ -184,5 +190,6 @@ pub(super) fn inspect_rvc_model(path: &Path) -> Result<RvcModelInfo> {
         expected_feat_channels,
         io_names,
         rvc_sample_rate,
+        has_pitch,
     })
 }

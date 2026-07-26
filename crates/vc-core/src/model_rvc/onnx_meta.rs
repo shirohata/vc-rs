@@ -69,8 +69,8 @@ pub(super) struct ModelIo {
 pub(super) struct RvcIoNames {
     pub(super) feats: String,
     pub(super) p_len: String,
-    pub(super) pitch: String,
-    pub(super) pitchf: String,
+    pub(super) pitch: Option<String>,
+    pub(super) pitchf: Option<String>,
     pub(super) sid: String,
     pub(super) audio: String,
     /// Optional latent-noise input. Some RVC exporters (e.g. RVC WebUI) expose
@@ -80,6 +80,8 @@ pub(super) struct RvcIoNames {
     /// fresh `N(0, 1)` tensor of this shape each inference; `None` means the model
     /// samples its own noise and needs no extra input.
     pub(super) rnd: Option<RvcRndInput>,
+    /// Whether the model was trained with F0 guidance (has pitch/pitchf inputs).
+    pub(super) has_pitch: bool,
 }
 
 /// The resolved name and static channel count (`inter_channels`, the middle axis
@@ -111,11 +113,12 @@ impl RvcIoNames {
         Self {
             feats: "feats".to_string(),
             p_len: "p_len".to_string(),
-            pitch: "pitch".to_string(),
-            pitchf: "pitchf".to_string(),
+            pitch: Some("pitch".to_string()),
+            pitchf: Some("pitchf".to_string()),
             sid: "sid".to_string(),
             audio: "audio".to_string(),
             rnd: None,
+            has_pitch: true,
         }
     }
 }
@@ -164,18 +167,78 @@ impl ModelIo {
         Ok(())
     }
 
+    /// Inspect the `metadata` property JSON to see if the exporter explicitly
+    /// recorded the model's F0 state:
+    /// - `Some(true)` when metadata claims `"f0": 1` or `"f0": true`
+    /// - `Some(false)` when metadata claims `"f0": 0` or `"f0": false`
+    /// - `None` when metadata or `"f0"` field is unrecorded.
+    pub(super) fn claimed_f0(&self) -> Option<bool> {
+        let metadata = self.metadata_value("metadata")?;
+        let compact: String = metadata.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains(r#""f0":1"#) || compact.contains(r#""f0":true"#) {
+            Some(true)
+        } else if compact.contains(r#""f0":0"#) || compact.contains(r#""f0":false"#) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     /// Resolve every RVC generator I/O name to the alias this model exports,
     /// erroring with the model's actual names when a role cannot be matched.
     pub(super) fn resolve_rvc_io_names(&self) -> Result<RvcIoNames> {
+        let pitch = self.resolve_optional_input_alias(RVC_PITCH_ALIASES);
+        let pitchf = self.resolve_optional_input_alias(RVC_PITCHF_ALIASES);
+
+        // Require that pitch and pitchf inputs must either BOTH exist or NEITHER exist.
+        if pitch.is_some() != pitchf.is_some() {
+            bail!(
+                "RVC model input tensor mismatch: pitch input is {:?}, but pitchf input is {:?}. \
+                 Pitch inputs must either both exist (F0-enabled) or neither exist (F0-disabled).",
+                pitch,
+                pitchf
+            );
+        }
+
+        let has_pitch = pitch.is_some();
+        let claimed_f0 = self.claimed_f0();
+
+        // Enforce strict agreement between model metadata claims and actual ONNX graph inputs!
+        match claimed_f0 {
+            Some(true) if !has_pitch => {
+                bail!(
+                    "RVC model metadata explicitly claims f0=1/true (F0 enabled), \
+                     but the ONNX model graph is missing required 'pitch' and 'pitchf' input tensors!"
+                );
+            }
+            Some(false) if has_pitch => {
+                bail!(
+                    "RVC model metadata explicitly claims f0=0/false (F0 disabled), \
+                     but the ONNX model graph unexpectedly contains 'pitch'/'pitchf' input tensors!"
+                );
+            }
+            _ => {}
+        }
+
         Ok(RvcIoNames {
             feats: self.resolve_input_alias("feats", RVC_FEATS_ALIASES)?,
             p_len: self.resolve_input_alias("p_len", RVC_P_LEN_ALIASES)?,
-            pitch: self.resolve_input_alias("pitch", RVC_PITCH_ALIASES)?,
-            pitchf: self.resolve_input_alias("pitchf", RVC_PITCHF_ALIASES)?,
+            pitch,
+            pitchf,
             sid: self.resolve_input_alias("sid", RVC_SID_ALIASES)?,
             audio: self.resolve_rvc_output()?,
             rnd: self.resolve_rvc_rnd()?,
+            has_pitch,
         })
+    }
+
+    fn resolve_optional_input_alias(&self, aliases: &[&str]) -> Option<String> {
+        for alias in aliases {
+            if self.input(alias).is_some() {
+                return Some((*alias).to_string());
+            }
+        }
+        None
     }
 
     /// Detect the optional latent-noise input. Returns `None` when the model
@@ -241,20 +304,23 @@ impl ModelIo {
         })
     }
 
-    pub(super) fn validate_rvc_metadata(&self) -> Result<()> {
-        if let Some(metadata) = self.metadata_value("metadata") {
-            // Exporters format the `f0` flag differently: vcclient emits the
-            // spaced integer `"f0": 1` (Python `json.dumps`), while compact
-            // exporters (RVC_CONVERTER / rvc-onnx-web) emit `"f0":true`. Strip
-            // whitespace and accept either truthy form so all of them load;
-            // f0=0 / f0=false (non-pitch models) still fail this guard. The
-            // leading quote in the needle keeps `"dynamicShapes":true` etc. from
-            // matching.
-            let compact: String = metadata.chars().filter(|c| !c.is_whitespace()).collect();
-            if !compact.contains(r#""f0":1"#) && !compact.contains(r#""f0":true"#) {
-                bail!("RVC model metadata does not indicate f0=1 or f0=true: {metadata}");
+    pub(super) fn validate_rvc_metadata(&self, io_names: &RvcIoNames) -> Result<()> {
+        if let Some(claimed) = self.claimed_f0() {
+            if claimed != io_names.has_pitch {
+                bail!(
+                    "RVC metadata mismatch: metadata claimed f0={claimed}, but graph has_pitch={}",
+                    io_names.has_pitch
+                );
             }
-            info!("RVC metadata: {metadata}");
+            info!(
+                "RVC metadata validated: claimed f0={} matches ONNX graph pitch tensors",
+                claimed
+            );
+        } else {
+            info!(
+                "RVC metadata: no explicit f0 property recorded; inferred has_pitch={} from ONNX graph tensors",
+                io_names.has_pitch
+            );
         }
         Ok(())
     }
@@ -725,36 +791,35 @@ mod tests {
     }
 
     #[test]
-    fn accepts_spaced_integer_and_compact_boolean_f0() {
-        // vcclient spaced integer, plus the compact/spaced boolean forms emitted
-        // by RVC_CONVERTER / rvc-onnx-web.
-        for json in [
-            r#"{"f0": 1}"#,
-            r#"{"f0":1}"#,
-            r#"{"f0":true,"samplingRate":32000}"#,
-            r#"{"f0": true}"#,
-        ] {
-            assert!(
-                io_with_metadata(json).validate_rvc_metadata().is_ok(),
-                "should accept {json}"
-            );
-        }
-    }
+    fn validates_strict_f0_metadata_claims_against_graph_tensors() {
+        // 1. Claim f0=1 with pitch tensors present -> OK
+        let io_f0_enabled = io_with_metadata(r#"{"f0": 1}"#);
+        let names_f0_enabled = io_f0_enabled.resolve_rvc_io_names().unwrap();
+        assert!(names_f0_enabled.has_pitch);
+        assert!(io_f0_enabled.validate_rvc_metadata(&names_f0_enabled).is_ok());
 
-    #[test]
-    fn rejects_non_pitch_f0_metadata() {
-        for json in [r#"{"f0":0}"#, r#"{"f0": 0}"#, r#"{"f0":false}"#] {
-            assert!(
-                io_with_metadata(json).validate_rvc_metadata().is_err(),
-                "should reject {json}"
-            );
-        }
-        // Absent metadata is permitted (the guard only runs when present).
-        assert!(
-            rvc_io(&["feats", "p_len", "pitch", "pitchf", "sid"], &["audio"])
-                .validate_rvc_metadata()
-                .is_ok()
-        );
+        // 2. Claim f0=0 with pitch tensors present -> ERR
+        let io_mismatch_disabled = io_with_metadata(r#"{"f0": 0}"#);
+        let err_disabled = io_mismatch_disabled.resolve_rvc_io_names().unwrap_err().to_string();
+        assert!(err_disabled.contains("metadata explicitly claims f0=0/false"), "{err_disabled}");
+
+        // 3. Claim f0=0 with NO pitch tensors -> OK
+        let mut io_disabled_ok = rvc_io(&["feats", "p_len", "sid"], &["audio"]);
+        io_disabled_ok.metadata = vec![("metadata".to_string(), r#"{"f0": 0}"#.to_string())];
+        let names_disabled = io_disabled_ok.resolve_rvc_io_names().unwrap();
+        assert!(!names_disabled.has_pitch);
+        assert!(io_disabled_ok.validate_rvc_metadata(&names_disabled).is_ok());
+
+        // 4. Claim f0=1 with NO pitch tensors -> ERR
+        let mut io_mismatch_enabled = rvc_io(&["feats", "p_len", "sid"], &["audio"]);
+        io_mismatch_enabled.metadata = vec![("metadata".to_string(), r#"{"f0": 1}"#.to_string())];
+        let err_enabled = io_mismatch_enabled.resolve_rvc_io_names().unwrap_err().to_string();
+        assert!(err_enabled.contains("metadata explicitly claims f0=1/true"), "{err_enabled}");
+
+        // 5. Partial pitch tensors (pitch present, pitchf missing) -> ERR
+        let io_partial = rvc_io(&["feats", "p_len", "pitch", "sid"], &["audio"]);
+        let err_partial = io_partial.resolve_rvc_io_names().unwrap_err().to_string();
+        assert!(err_partial.contains("pitch input is Some"), "{err_partial}");
     }
 
     #[test]

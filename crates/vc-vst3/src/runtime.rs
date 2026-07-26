@@ -590,11 +590,16 @@ impl WorkerCtx {
         chunk_samples: usize,
     ) -> anyhow::Result<RvcPipeline> {
         let report_progress = |progress| self.report_load_progress(progress);
+        let f0_model = if settings.f0_model.as_os_str().is_empty() {
+            None
+        } else {
+            Some(settings.f0_model.as_path())
+        };
         RvcPipeline::load(RvcPipelineConfig {
             model: &settings.model,
             embedder: &settings.embedder,
             embedder_output: settings.embedder_output.as_deref(),
-            f0_model: &settings.f0_model,
+            f0_model,
             provider,
             gpu_priority: settings.gpu_priority(),
             gpu_device_id: settings.gpu_device_id,

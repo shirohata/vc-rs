@@ -160,7 +160,7 @@ pub fn run_wav(args: WavArgs) -> Result<()> {
         model: &args.model,
         embedder: &args.embedder,
         embedder_output: args.embedder_output.as_deref(),
-        f0_model: &args.f0_model,
+        f0_model: args.f0_model.as_deref(),
         provider: args.provider,
         gpu_priority,
         gpu_device_id: args.gpu_device_id,
