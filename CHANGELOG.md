@@ -11,6 +11,39 @@ Version numbers come from `[workspace.package].version` in the root
 release archives. See [`docs/distribution.md`](docs/distribution.md) for the full
 versioning and publishing procedure.
 
+## [0.5.6] - 2026-12-27
+
+### Added
+
+- Japanese HuBERT (Applio) is available in the GUI, CLI, and VST3 editor for
+  voice models trained with this embedder. The CLI command is
+  `vc-rs embedders fetch applio-japanese-hubert-base --version 0.1.1`.
+  The download includes the contributor's model card.
+
+### Changed
+
+- The GUI, VST3 editor, and `embedders list` now show one standard ContentVec
+  choice for RVC v1/v2 and Applio v2. Saved selections keep their original
+  model paths. The CLI still accepts `rvc-fairseq-base` and `applio-contentvec`.
+
+### Fixed
+
+- VST3 now handles host resets that arrive during offline preroll at startup
+  or reload, so the next render starts with the correct stream state.
+- VST3 waits for offline preroll to finish before showing **Running**.
+- Native TensorRT keeps the engine build status visible while building a
+  missing engine and shows the loading status for cached engines.
+
+### Security
+
+- Updated `serde_json` to 1.0.157 and `url` to 2.5.9 to address four RustSec
+  advisories affecting JSON deserialization and URL handling.
+
+### Distribution notes
+
+- Windows binaries are not code-signed. Windows may display a security warning
+  when downloading or running them.
+
 ## [0.5.5] - 2026-11-06
 
 ### Added
@@ -364,6 +397,7 @@ Initial release.
 - One-shot distribution packaging scripts for all four Windows x64 variants.
 - Auto-generated bundled third-party license notices during packaging.
 
+[0.5.6]: https://github.com/shirohata/vc-rs/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/shirohata/vc-rs/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/shirohata/vc-rs/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/shirohata/vc-rs/compare/v0.5.2...v0.5.3

@@ -20,7 +20,7 @@ pub struct FileSpec {
     pub sha256: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Output {
     pub name: String,
     pub layer: u32,
@@ -47,6 +47,7 @@ pub struct Model {
     pub id: String,
     pub version: String,
     pub label: String,
+    superseded_by: Option<String>,
     pub license: String,
     pub url: Option<String>,
     pub archive: FileSpec,
@@ -72,6 +73,20 @@ pub struct Selection {
 }
 
 impl Model {
+    /// Related packages share a picker entry and keep their original
+    /// IDs and hashes for saved selections, cache verification, and CLI use.
+    pub fn choice_id(&self) -> &str {
+        self.superseded_by.as_deref().unwrap_or(&self.id)
+    }
+
+    /// Explicitly reselecting an older v2-only package offers the full
+    /// output contract. Opening a saved selection still uses its exact package.
+    pub fn choice_target<'a>(&'a self, current: Option<&'a Self>) -> &'a Self {
+        current
+            .filter(|model| model.choice_id() == self.id && model.outputs == self.outputs)
+            .unwrap_or(self)
+    }
+
     pub fn onnx(&self) -> &FileSpec {
         self.members
             .iter()
@@ -104,6 +119,12 @@ pub fn catalog() -> &'static [Model] {
     MODELS.get_or_init(|| {
         serde_json::from_str(include_str!("catalog.json")).expect("compiled embedder catalog")
     })
+}
+
+pub fn available_catalog() -> impl Iterator<Item = &'static Model> {
+    catalog()
+        .iter()
+        .filter(|model| model.superseded_by.is_none())
 }
 
 pub fn find(id: &str, version: &str) -> Result<&'static Model> {
@@ -178,7 +199,7 @@ fn verify(path: &Path, spec: &FileSpec, cancel: &AtomicBool) -> Result<()> {
     copy_checked(&mut file, &mut std::io::sink(), spec, cancel, |_| {})
 }
 
-/// All four pinned members must be present; existence/size alone is not readiness.
+/// All pinned members must be present; existence/size alone is not readiness.
 pub fn verify_cached(model: &Model, root: &Path, cancel: &AtomicBool) -> Result<()> {
     validate_contract(model)?;
     cancelled(cancel)?;
@@ -214,8 +235,22 @@ fn validate_contract(model: &Model) -> Result<()> {
         hash(&model.archive.sha256) && model.archive.size <= 1024 * 1024 * 1024,
         "Invalid archive contract"
     );
-    ensure!(model.members.len() == 4, "Invalid member contract");
-    for name in ["model.onnx", "README.md", "README.ja.md", "LICENSE.txt"] {
+    // v0.1.1 adds the contributor's model card. Keep the original four-file
+    // packages valid while pinning and preserving this attribution when supplied.
+    ensure!(
+        matches!(model.members.len(), 4 | 5),
+        "Invalid member contract"
+    );
+    for name in [
+        "model.onnx",
+        "README.md",
+        "README.ja.md",
+        "LICENSE.txt",
+        "MODEL_CARD.md",
+    ] {
+        if name == "MODEL_CARD.md" && model.members.len() == 4 {
+            continue;
+        }
         let matching: Vec<_> = model.members.iter().filter(|f| f.name == name).collect();
         ensure!(matching.len() == 1, "Invalid member contract");
         let spec = matching[0];

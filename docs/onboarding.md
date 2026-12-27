@@ -100,12 +100,15 @@ checks model-role compatibility. Completed reference files are reused; partial
 transfers are not resumed. Obsolete checks are associated with their original
 paths, and download/selection changes invalidate readiness.
 
-The normal screen's **Model → Embedder** picker includes all published profiles
-with Custom last. Saved legacy ContentVec settings retain their paths and source
-values, without a duplicate entry for new selections. Select a profile there;
+The normal screen's **Model → Embedder** picker lists **ContentVec** for RVC
+v1/v2 and Applio v2 models trained with standard ContentVec, with Custom last.
+Opening an existing selection uses its saved path and package identity.
+Reselecting **ContentVec** from the former Applio package offers the shared package.
+Select a profile there;
 its acquisition controls appear directly below the picker. Preparation's Details
 also offer **Embedder packages**. Use **Download and use** to
-acquire the pinned [v0.1.0 release package](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.0).
+acquire the pinned release package: [v0.1.1 for Japanese HuBERT](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.1),
+or [v0.1.0 for the other profiles](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.0).
 Merely opening
 setup or selecting an entry does not acquire anything. A new package choice is
 previewed without replacing the saved ONNX path; Start/Restart waits for verified
@@ -117,7 +120,8 @@ Custom paths remain
 available when switching back from a package. Identity/version is saved beside
 the existing path without migrating older selections. Apply through the normal
 Start/Restart operation. The package directory retains the English/Japanese
-READMEs and LICENSE. **Download and use** verifies and reuses all four cached
+READMEs and LICENSE, plus the contributor's `MODEL_CARD.md` for Japanese HuBERT.
+**Download and use** verifies and reuses all cached
 files when available, without downloading them again. Downloaded profiles hide
 the download button. Selecting a cached profile verifies it locally in the
 background; failed verification keeps the previous selection and offers an

@@ -838,9 +838,9 @@ fn ui_embedder_picker_lists_every_package_before_download_and_applies_after_veri
         h.run_steps(4);
         h.get_by_label(lang.text("Embedder")).click();
         h.run_steps(4);
-        assert!(h.query_by_label("ContentVec").is_none());
+        assert!(h.query_by_label("ContentVec (Applio)").is_none());
         let mut previous_y = 0.0;
-        for model in vc_models::catalog() {
+        for model in vc_models::available_catalog() {
             let node = h.get_by_label(lang.text(&model.label));
             assert!(node.rect().min.y > previous_y);
             previous_y = node.rect().min.y;
@@ -875,6 +875,51 @@ fn ui_embedder_picker_lists_every_package_before_download_and_applies_after_veri
             .accesskit_node()
             .is_disabled());
     }
+}
+
+#[test]
+fn ui_applio_contentvec_selection_keeps_its_path_until_shared_embedder_is_verified() {
+    let lang = text::Language::English;
+    let old = vc_models::find("applio-contentvec", "0.1.0").unwrap();
+    let shared = vc_models::find("rvc-hubert-base", "0.1.0").unwrap();
+    let cache = packages::tests::CacheFixture::new(shared);
+    let mut fixture = ready_main_fixture(lang);
+    let old_path = old.model_path(&cache.0).to_string_lossy().into_owned();
+    fixture.app.settings.embedder = old_path.clone();
+    fixture.app.settings.embedder_package = Some(old.selection());
+    fixture.app.settings.support_custom_mode[0] = "package".into();
+    fixture.app.onboarding.effects.support_cache_dir = cache.0.clone();
+
+    let mut h = harness(fixture);
+    h.get_by_label("Model").click();
+    h.run_steps(4);
+    assert_eq!(
+        h.state().app.settings.embedder_package,
+        Some(old.selection())
+    );
+    assert!(h
+        .state()
+        .app
+        .onboarding
+        .effects
+        .package_cache_checks
+        .is_empty());
+    h.get_by_label("Embedder").click();
+    h.run_steps(4);
+    h.get_by_label("ContentVec").click();
+    h.run_steps(4);
+    assert_eq!(h.state().app.settings.embedder, old_path);
+    assert_eq!(
+        h.state().app.onboarding.effects.package_cache_checks,
+        std::slice::from_ref(&shared.id)
+    );
+
+    packages::tests::finish(&mut h.state_mut().app, true);
+    h.run_steps(4);
+    assert_eq!(
+        h.state().app.settings.embedder_package,
+        Some(shared.selection())
+    );
 }
 
 #[test]

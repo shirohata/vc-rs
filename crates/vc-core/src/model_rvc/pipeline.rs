@@ -445,14 +445,20 @@ fn report_native_load_progress(
     profile: &TensorRtSessionProfile,
     role: LoadModelRole,
 ) {
-    if let Some(progress) = native_engine_build_progress(native_engine_is_cached(profile), role) {
-        report_progress(config, progress);
-    }
-    report_progress(config, LoadProgress::LoadingModel { role });
+    report_progress(
+        config,
+        native_load_progress(native_engine_is_cached(profile), role),
+    );
 }
 
-fn native_engine_build_progress(cached: bool, role: LoadModelRole) -> Option<LoadProgress> {
-    (!cached).then_some(LoadProgress::BuildingEngine { role })
+fn native_load_progress(cached: bool, role: LoadModelRole) -> LoadProgress {
+    // The session loader builds a missing engine synchronously. Front-ends
+    // show only the latest notification, so publish one stage for this call.
+    if cached {
+        LoadProgress::LoadingModel { role }
+    } else {
+        LoadProgress::BuildingEngine { role }
+    }
 }
 
 impl RvcPipeline {
@@ -501,19 +507,12 @@ impl RvcPipeline {
         }
         if let crate::denoise::GtcrnBackend::NativeTensorRt { gpu_device_id, .. } = gtcrn.backend {
             let model = crate::denoise::model_file_for_cache_probe(gtcrn.model_dir)?;
-            if !native_gtcrn_engine_is_cached(&model, gpu_device_id) {
-                report_progress(
-                    &config,
-                    LoadProgress::BuildingEngine {
-                        role: LoadModelRole::Gtcrn,
-                    },
-                );
-            }
             report_progress(
                 &config,
-                LoadProgress::LoadingModel {
-                    role: LoadModelRole::Gtcrn,
-                },
+                native_load_progress(
+                    native_gtcrn_engine_is_cached(&model, gpu_device_id),
+                    LoadModelRole::Gtcrn,
+                ),
             );
         }
         // Build the adapter at 16 kHz so its resamplers are bypass — only the
@@ -1969,13 +1968,21 @@ mod progress_tests {
     }
 
     #[test]
-    fn native_engine_build_progress_is_only_reported_for_cache_miss() {
-        assert_eq!(native_engine_build_progress(true, LoadModelRole::Rvc), None);
-        assert_eq!(
-            native_engine_build_progress(false, LoadModelRole::Rvc),
-            Some(LoadProgress::BuildingEngine {
-                role: LoadModelRole::Rvc
-            })
-        );
+    fn native_load_progress_distinguishes_build_from_cached_load() {
+        for role in [
+            LoadModelRole::ContentVec,
+            LoadModelRole::Rvc,
+            LoadModelRole::Rmvpe,
+            LoadModelRole::Gtcrn,
+        ] {
+            assert_eq!(
+                native_load_progress(false, role),
+                LoadProgress::BuildingEngine { role }
+            );
+            assert_eq!(
+                native_load_progress(true, role),
+                LoadProgress::LoadingModel { role }
+            );
+        }
     }
 }

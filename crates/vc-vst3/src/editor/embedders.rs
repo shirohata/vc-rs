@@ -242,12 +242,13 @@ impl EditorState {
         egui::ComboBox::new("embedder-profile", "Embedder")
             .selected_text(selected.map_or("Custom", |model| model.label.as_str()))
             .show_ui(ui, |ui| {
-                for model in vc_models::catalog() {
+                for model in vc_models::available_catalog() {
+                    let active = selected.filter(|current| current.choice_id() == model.id);
                     if ui
-                        .selectable_label(selected.is_some_and(|s| s.id == model.id), &model.label)
+                        .selectable_label(active.is_some(), &model.label)
                         .clicked()
                     {
-                        requested = Some(model);
+                        requested = Some(model.choice_target(active));
                         ui.close();
                     }
                 }

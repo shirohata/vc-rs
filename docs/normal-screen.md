@@ -8,8 +8,8 @@ Model settings sit under voice selection. RMVPE offers the reference download or
 a custom path. Existing paths are inferred on migration; custom paths are
 remembered when switching away and retained in GUI settings. Saved reference
 ContentVec paths/source settings remain usable, without a separate legacy entry
-for new selections. The Embedder picker lists the published profiles before
-Custom, which appears last. Profiles are visible before
+for new selections. The Embedder picker lists **ContentVec** for RVC v1/v2 and
+Applio v2, with Custom last. Profiles are visible before
 installation. Selecting an uninstalled profile exposes its download button
 in place; downloaded profiles show their status without that button. Selecting
 a cached profile verifies it on a background worker without downloading.

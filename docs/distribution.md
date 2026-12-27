@@ -52,12 +52,15 @@ by `download-models.ps1`; they are third-party files and must not be added to a
 release archive.
 
 The standalone GUI/CLI and VST3 share a fixed catalog for optional vc-embedders
-packages from [rvc-embedders-onnx](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.0).
+packages from rvc-embedders-onnx:
+[Japanese HuBERT v0.1.1](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.1)
+and [the other profiles at v0.1.0](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.0).
 The catalog pins versioned asset URLs and the final archive/member hashes.
 Never bundle their ZIPs, extracted model caches, or machine-local acquisition
 records. A catalog update requires verification of the published bytes; local
 candidate hashes do not establish publication. Preserve the model-specific
-English/Japanese READMEs and LICENSE beside an acquired ONNX.
+English/Japanese READMEs and LICENSE beside an acquired ONNX, together with
+`MODEL_CARD.md` when included (Japanese HuBERT).
 
 ## Backend Isolation
 

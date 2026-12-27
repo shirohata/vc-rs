@@ -54,22 +54,33 @@ This downloads `.\assets\content_vec_500.onnx` and `.\assets\rmvpe.onnx`.
 ### Embedder packages
 
 `embedders list` lists the fixed packages from
-[rvc-embedders-onnx v0.1.0](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.0).
+[rvc-embedders-onnx v0.1.0](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.0)
+and [Japanese HuBERT v0.1.1](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.1).
 Use `fetch` to download an exact package, or import its matching local ZIP.
+Japanese HuBERT requires `--version 0.1.1`; the other five listed packages and the
+CLI's default version remain `0.1.0`.
+
+The list shows one **ContentVec** entry (`rvc-hubert-base`). Saved selections
+keep their original paths. For existing scripts, `fetch`, `import` and `verify`
+still accept `rvc-fairseq-base` and `applio-contentvec` at version `0.1.0`.
 
 ```powershell
 .\vc-rs.exe embedders list
 .\vc-rs.exe embedders fetch applio-spin --version 0.1.0
 .\vc-rs.exe embedders import applio-spin --version 0.1.0 --zip .\vc-embedders-0.1.0-applio-spin.zip
 .\vc-rs.exe embedders verify applio-spin --version 0.1.0
+.\vc-rs.exe embedders fetch applio-japanese-hubert-base --version 0.1.1
+.\vc-rs.exe embedders import applio-japanese-hubert-base --version 0.1.1 --zip .\vc-embedders-0.1.1-applio-japanese-hubert-base.zip
+.\vc-rs.exe embedders verify applio-japanese-hubert-base --version 0.1.1
 ```
 
 The command prints the installed `model.onnx` path; pass it through `--embedder`
 to `run`/`wav`, or select it in the GUI/VST3. `--cache-dir` overrides the shared
 model-cache root (normally `%LOCALAPPDATA%\vc-rs\models`, falling back to
 `%APPDATA%`). Each ID/version/ONNX hash has a separate directory containing the
-ONNX, English/Japanese READMEs, and LICENSE. Acquisition verifies the ZIP and all
-four members against the built-in catalog, reuses verified entries, and preserves
+ONNX, English/Japanese READMEs, and LICENSE, plus `MODEL_CARD.md` for Japanese
+HuBERT. Acquisition verifies the ZIP and every member against the built-in catalog,
+reuses verified entries, and preserves
 existing files on failure or cancellation. Interrupted transfers restart when
 retried. Ctrl+C requests cancellation. `embedders fetch` uses the pinned Release
 URL. There is no startup acquisition,
@@ -78,10 +89,15 @@ latest-version lookup, or automatic replacement of an existing selection.
 Select the weights, feature layer, projection, and waveform preprocessing used
 to train the voice model. ContentVec, language-specific HuBERT, SPIN and SPIN v2
 are distinct; matching output dimensions do not establish compatibility.
-The RVC profiles supply `unit9` (layer 9 with trained projection, 256 channels)
-and `unit12` (layer 12, 768 channels). The Applio packages supply only `unit12`.
+The shared **ContentVec** package (`rvc-hubert-base`) supplies `unit9` for RVC v1
+(layer 9 with trained projection, 256 channels) and `unit12` for RVC v2 and
+Applio v2 (layer 12, 768 channels). Legacy Applio v1 uses a custom ONNX with the
+projected layer 12 output. The other Applio packages supply only `unit12`.
 Input is float32 mono at 16 kHz, scaled to approximately `[-1,1]`, without
 mean/variance normalization. Generator/vocoder support is a separate condition.
+Japanese HuBERT is for Applio voice models trained with that embedder; Japanese
+audio alone is not a reason to select it. It supplies `unit12` only (layer 12,
+768 channels, without final projection) under Apache-2.0.
 
 ### Diagnostics
 

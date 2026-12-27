@@ -9,7 +9,7 @@ use crate::cli::{EmbedderPackageArgs, EmbeddersArgs, EmbeddersCommand};
 pub fn run(args: EmbeddersArgs) -> Result<()> {
     match args.command {
         EmbeddersCommand::List => {
-            for model in vc_models::catalog() {
+            for model in vc_models::available_catalog() {
                 println!(
                     "{} {} · {} · {} · {:.1} MB · {}",
                     model.id,
@@ -45,7 +45,7 @@ pub fn run(args: EmbeddersArgs) -> Result<()> {
             let (model, root) = resolve(&package)?;
             let cancel = cancellation()?;
             vc_models::verify_cached(model, &root, &cancel)?;
-            println!("Verified ONNX, English/Japanese READMEs and LICENSE.");
+            println!("Verified ONNX and all package documents.");
             println!("{}", model.model_path(&root).display());
             Ok(())
         }

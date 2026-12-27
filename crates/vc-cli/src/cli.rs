@@ -88,7 +88,7 @@ pub enum EmbeddersCommand {
     },
     /// Fetch the pinned published asset, or report that its source is unset.
     Fetch(EmbedderPackageArgs),
-    /// Verify ONNX and all three companion documents in the managed cache.
+    /// Verify ONNX and all companion documents in the managed cache.
     Verify(EmbedderPackageArgs),
 }
 

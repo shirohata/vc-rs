@@ -244,16 +244,18 @@ impl VcGui {
             // can shrink the header's clip rect after a long path was laid out.
             ui.set_min_width(ui.available_width());
             ui.small(lang.text("Choose the embedder used to train your voice model. Matching dimensions alone do not establish compatibility."));
+            let default = vc_models::available_catalog().next().expect("default embedder package");
             if self.onboarding.packages.selected.is_empty() {
                 self.onboarding.packages.selected = self.settings.embedder_package.as_ref()
-                    .and_then(vc_models::selected).unwrap_or(&vc_models::catalog()[0]).id.clone();
+                    .and_then(vc_models::selected).unwrap_or(default).id.clone();
             }
-            let selected = vc_models::catalog().iter().find(|m| m.id == self.onboarding.packages.selected).unwrap_or(&vc_models::catalog()[0]);
+            let selected = vc_models::catalog().iter().find(|m| m.id == self.onboarding.packages.selected).unwrap_or(default);
             let mut requested = None;
             egui::ComboBox::new("embedder-package-choice", lang.text("Package")).selected_text(lang.text(&selected.label)).show_ui(ui, |ui| {
-                for model in vc_models::catalog() {
-                    if ui.selectable_label(model.id == selected.id, lang.text(&model.label)).clicked() {
-                        requested = Some(model);
+                for model in vc_models::available_catalog() {
+                    let is_selected = selected.choice_id() == model.id;
+                    if ui.selectable_label(is_selected, lang.text(&model.label)).clicked() {
+                        requested = Some(model.choice_target(Some(selected)));
                         ui.close();
                     }
                 }
@@ -261,7 +263,7 @@ impl VcGui {
             if let Some(model) = requested {
                 self.select_embedder_package(model);
             }
-            let model = vc_models::catalog().iter().find(|m| m.id == self.onboarding.packages.selected).unwrap();
+            let model = requested.unwrap_or(selected);
             self.embedder_package_controls_ui(ui, model);
         });
     }

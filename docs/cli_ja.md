@@ -53,19 +53,27 @@ pwsh .\download-models.ps1
 ### Embedderパッケージ
 
 `embedders list` は[rvc-embedders-onnx v0.1.0](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.0)
+と[日本語HuBERT v0.1.1](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.1)
 の固定パッケージを表示します。`fetch`で選んだパッケージを取得するか、対応するローカルZIPを取り込めます。
+日本語HuBERTには`--version 0.1.1`を指定します。ほかの表示対象5パッケージとCLIの既定版は`0.1.0`です。
+
+一覧では **ContentVec** を1項目（`rvc-hubert-base`）にまとめています。保存済みの選択は元のパスを保持します。
+`fetch`、`import`、`verify`では引き続き旧IDの`rvc-fairseq-base`と`applio-contentvec`（いずれも`0.1.0`）を使えます。
 
 ```powershell
 .\vc-rs.exe embedders list
 .\vc-rs.exe embedders fetch applio-spin --version 0.1.0
 .\vc-rs.exe embedders import applio-spin --version 0.1.0 --zip .\vc-embedders-0.1.0-applio-spin.zip
 .\vc-rs.exe embedders verify applio-spin --version 0.1.0
+.\vc-rs.exe embedders fetch applio-japanese-hubert-base --version 0.1.1
+.\vc-rs.exe embedders import applio-japanese-hubert-base --version 0.1.1 --zip .\vc-embedders-0.1.1-applio-japanese-hubert-base.zip
+.\vc-rs.exe embedders verify applio-japanese-hubert-base --version 0.1.1
 ```
 
 表示された`model.onnx`のパスを`run`／`wav`の`--embedder`やGUI／VST3で指定します。
 保存先は通常`%LOCALAPPDATA%\vc-rs\models`、未設定なら`%APPDATA%`配下です。
 `--cache-dir`で保存先のルートを変更できます。ID・version・ONNXハッシュごとに分離し、
-ONNXと日英のREADME・LICENSEを揃えて保存します。ZIPと4ファイルのサイズ・SHA-256を
+ONNXと日英のREADME・LICENSE、日本語HuBERTでは`MODEL_CARD.md`も揃えて保存します。ZIPと全ファイルのサイズ・SHA-256を
 内蔵カタログと照合し、検証済みキャッシュは再利用します。取得失敗やキャンセルで
 既存ファイルを破壊せず、中断した転送は再試行時に最初から取得します。
 Ctrl+Cでキャンセルを要求できます。
@@ -74,9 +82,13 @@ Ctrl+Cでキャンセルを要求できます。
 
 音声モデルの学習時と同じ重み・特徴層・射影・波形前処理を選んでください。
 ContentVec、言語別HuBERT、SPIN、SPIN v2は別の特徴量で、次元の一致だけでは互換になりません。
-RVC用は`unit9`（第9層＋学習済み射影、256次元）と`unit12`（第12層、768次元）、
-Applio用は`unit12`のみです。入力は16 kHzモノラルfloat32、約`[-1,1]`にスケーリングし、
+共通の **ContentVec**（`rvc-hubert-base`）はRVC v1向けの`unit9`（第9層＋学習済み射影、256次元）と、
+RVC v2・Applio v2向けの`unit12`（第12層、768次元）を出力します。
+旧Applio v1は第12層を射影した出力を持つカスタムONNXを使います。他のApplio用パッケージは`unit12`のみです。
+入力は16 kHzモノラルfloat32、約`[-1,1]`にスケーリングし、
 平均・分散の標準化を加えません。生成器／Vocoderの対応は別に確認が必要です。
+日本語HuBERTは、そのembedderで学習したApplio音声モデル向けです。入力音声が日本語という理由だけでは選ばないでください。
+出力は`unit12`のみ（第12層・768次元・最終射影なし）、ライセンスはApache-2.0です。
 
 ### 診断
 

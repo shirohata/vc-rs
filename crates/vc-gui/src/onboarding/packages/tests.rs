@@ -155,7 +155,8 @@ fn ui_package_acquisition_is_explicit_localized_and_keeps_custom_until_success()
         h.get_by_label(language.text("Download and use"));
         h.get_by_label(language.text("Package")).click();
         h.run_steps(4);
-        h.get_by_label(language.text("SPIN v2 (Applio)")).click();
+        h.get_by_label(language.text("Japanese HuBERT (Applio)"))
+            .click();
         h.run_steps(4);
         assert!(h.state().onboarding.effects.package_requests.is_empty());
         assert!(h.query_by_label("Import ZIP and use…").is_none());
@@ -164,13 +165,13 @@ fn ui_package_acquisition_is_explicit_localized_and_keeps_custom_until_success()
         h.run_steps(4);
         assert_eq!(
             h.state().onboarding.effects.package_requests,
-            ["applio-spin-v2"]
+            ["applio-japanese-hubert-base"]
         );
         assert_eq!(h.state().settings.embedder, "my-custom.onnx");
         assert!(h.state().settings.embedder_package.is_none());
         finish(h.state_mut(), true);
         h.run_steps(4);
-        let model = vc_models::find("applio-spin-v2", "0.1.0").unwrap();
+        let model = vc_models::find("applio-japanese-hubert-base", "0.1.1").unwrap();
         let settings = &h.state().settings;
         assert_eq!(settings.embedder_package, Some(model.selection()));
         assert_eq!(settings.support_custom_mode[0], "package");

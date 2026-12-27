@@ -614,18 +614,15 @@ impl VcGui {
                 ui.selectable_value(&mut source, "downloaded", name);
             }
             if index == 0 {
-                for model in vc_models::catalog() {
+                for model in vc_models::available_catalog() {
                     let selected = pending
-                        .map(|m| m.id.as_str())
-                        .or_else(|| (source == "package").then(|| package.unwrap().id.as_str()));
+                        .or_else(|| (source == "package").then(|| package.unwrap()))
+                        .filter(|current| current.choice_id() == model.id);
                     if ui
-                        .selectable_label(
-                            selected == Some(model.id.as_str()),
-                            lang.text(&model.label),
-                        )
+                        .selectable_label(selected.is_some(), lang.text(&model.label))
                         .clicked()
                     {
-                        requested_package = Some(model);
+                        requested_package = Some(model.choice_target(selected));
                         ui.close();
                     }
                 }

@@ -20,7 +20,11 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn fixture() -> (Model, Vec<u8>) {
-    let mut model = catalog()[0].clone();
+    fixture_for(&catalog()[0])
+}
+
+fn fixture_for(model: &Model) -> (Model, Vec<u8>) {
+    let mut model = model.clone();
     model.id = "fixture".into();
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for spec in &mut model.members {
@@ -58,7 +62,19 @@ fn install_fixture(model: &Model, bytes: &[u8], root: &Path) -> Result<Installed
 
 #[test]
 fn catalog_identifies_exact_profiles_and_pins_published_release_assets() {
-    assert_eq!(catalog().len(), 7);
+    assert_eq!(catalog().len(), 8);
+    assert_eq!(available_catalog().count(), 6);
+    let fairseq = find("rvc-fairseq-base", "0.1.0").unwrap();
+    let applio = find("applio-contentvec", "0.1.0").unwrap();
+    let contentvec = available_catalog().next().unwrap();
+    assert_eq!(contentvec.id, "rvc-hubert-base");
+    assert_eq!(contentvec.label, "ContentVec");
+    assert_eq!(fairseq.choice_id(), contentvec.id);
+    assert_eq!(applio.choice_id(), contentvec.id);
+    assert_eq!(selected(&fairseq.selection()).unwrap().id, fairseq.id);
+    assert_eq!(selected(&applio.selection()).unwrap().id, applio.id);
+    assert_eq!(contentvec.choice_target(Some(fairseq)).id, fairseq.id);
+    assert_eq!(contentvec.choice_target(Some(applio)).id, contentvec.id);
     let mut ids = std::collections::HashSet::new();
     for model in catalog() {
         validate_contract(model).unwrap();
@@ -98,6 +114,31 @@ fn catalog_identifies_exact_profiles_and_pins_published_release_assets() {
     selection.onnx_sha256 = spin2.onnx().sha256.clone();
     assert!(selected(&selection).is_none());
     assert!(find("applio-spin", "latest").is_err());
+}
+
+#[test]
+fn japanese_package_preserves_and_verifies_contributor_model_card() {
+    let japanese = find("applio-japanese-hubert-base", "0.1.1").unwrap();
+    assert_eq!(japanese.members.len(), 5);
+    assert!(find(&japanese.id, "0.1.0").is_err());
+    let (model, bytes) = fixture_for(japanese);
+    let temp = Temp::new();
+    let installed = install_fixture(&model, &bytes, &temp.0).unwrap();
+    let card = installed.path.with_file_name("MODEL_CARD.md");
+    assert_eq!(fs::read(&card).unwrap(), b"MODEL_CARD.md");
+    fs::write(&card, b"corrupt attribution").unwrap();
+    assert!(verify_cached(&model, &temp.0, &AtomicBool::new(false)).is_err());
+    assert!(!install_fixture(&model, &bytes, &temp.0).unwrap().reused);
+    verify_cached(&model, &temp.0, &AtomicBool::new(false)).unwrap();
+
+    let mut invalid = model.clone();
+    invalid
+        .members
+        .iter_mut()
+        .find(|member| member.name == "MODEL_CARD.md")
+        .unwrap()
+        .name = "unexpected.md".into();
+    assert!(validate_contract(&invalid).is_err());
 }
 
 #[test]
@@ -399,7 +440,8 @@ fn published_documents_repair_a_prepublication_cache_without_changing_model_path
 fn import_real_local_package() {
     let source = PathBuf::from(std::env::var_os("VC_RS_EMBEDDER_ZIP").expect("VC_RS_EMBEDDER_ZIP"));
     let id = std::env::var("VC_RS_EMBEDDER_ID").expect("VC_RS_EMBEDDER_ID");
-    let model = find(&id, "0.1.0").unwrap();
+    let version = std::env::var("VC_RS_EMBEDDER_VERSION").unwrap_or_else(|_| "0.1.0".into());
+    let model = find(&id, &version).unwrap();
     let temp = Temp::new();
     import(model, &source, &temp.0, &AtomicBool::new(false), |_| {}).unwrap();
     verify_cached(model, &temp.0, &AtomicBool::new(false)).unwrap();

@@ -685,6 +685,10 @@ impl WorkerCtx {
                 self.set_idle_status();
             }
         }
+        // A reset during model loading is covered by the new timeline. A reset
+        // during preroll may change the host mode, so acknowledge only the
+        // generation we took before deciding whether to prime.
+        let mut generation = self.state.generation.load(Ordering::Acquire);
         if let Some(current) = converter.as_mut() {
             if let Err(err) = self.prepare_offline(current.as_mut(), &zero_input) {
                 self.set_error("offline preroll failed", format!("{err:#}"));
@@ -692,7 +696,6 @@ impl WorkerCtx {
             }
         }
         self.publish_conversion(&initial_settings, converter.is_some());
-        let mut generation = self.state.generation.load(Ordering::Acquire);
         self.state
             .ready_generation
             .store(generation, Ordering::Release);
@@ -736,6 +739,7 @@ impl WorkerCtx {
                 self.state.generation.fetch_add(1, Ordering::AcqRel);
                 self.publish_conversion(&settings, false);
                 converter = self.load_conversion(&settings, chunk_samples);
+                generation = self.state.generation.load(Ordering::Acquire);
                 if let Some(current) = converter.as_mut() {
                     if let Err(err) = self.prepare_offline(current.as_mut(), &zero_input) {
                         self.set_error("offline preroll failed", format!("{err:#}"));
@@ -744,9 +748,6 @@ impl WorkerCtx {
                 }
                 input_acc.clear();
                 self.drain_input();
-                // Loading made a fresh model timeline. A host reset issued
-                // during the load is covered by that same fresh initialization.
-                generation = self.state.generation.load(Ordering::Acquire);
                 self.publish_conversion(&settings, converter.is_some());
                 self.state
                     .ready_generation
@@ -938,6 +939,11 @@ impl WorkerCtx {
     }
 
     fn publish_conversion(&self, settings: &PluginConfig, loaded: bool) {
+        // Offline preroll can still fail after model loading succeeds.
+        // Only advertise Running after both steps have succeeded.
+        if loaded {
+            self.set_status(format!("running ({})", settings.provider().label()));
+        }
         if loaded || !settings.has_models() {
             // A failed rebuild/reload does not erase the last successful Load
             // authorization. Explicitly clearing the model set does revoke it.
@@ -1042,10 +1048,7 @@ impl WorkerCtx {
         self.set_status("loading…");
         let provider = settings.provider();
         match self.load_pipeline(settings, provider, chunk_samples) {
-            Ok(pipeline) => {
-                self.set_status(format!("running ({})", provider.label()));
-                Ok((Some(pipeline), kind))
-            }
+            Ok(pipeline) => Ok((Some(pipeline), kind)),
             Err(err) => {
                 nice_plug::nice_error!("vc-vst3: failed to load RVC pipeline: {err:#}");
                 self.set_error(format!("load failed: {err}"), format!("{err:#}"));
@@ -1178,6 +1181,7 @@ mod tests {
     struct FailingConversion {
         point: FailurePoint,
         primes: usize,
+        prime_gate: Option<(Sender<()>, Receiver<()>)>,
     }
 
     impl WorkerConversion for FailingConversion {
@@ -1190,6 +1194,10 @@ mod tests {
         }
         fn prime(&mut self, _: &[f32], _: u32) -> anyhow::Result<()> {
             self.primes += 1;
+            if let Some((started, release)) = self.prime_gate.take() {
+                started.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
             if self.primes > 1 && matches!(self.point, FailurePoint::OfflinePrime) {
                 anyhow::bail!("injected preroll failure");
             }
@@ -1245,7 +1253,11 @@ mod tests {
                 HOP * 2,
                 mode,
                 None,
-                Some(Box::new(FailingConversion { point, primes: 0 })),
+                Some(Box::new(FailingConversion {
+                    point,
+                    primes: 0,
+                    prime_gate: None,
+                })),
             );
             wait_for(|| {
                 runtime.state.has_converter.load(Ordering::Acquire)
@@ -1332,6 +1344,7 @@ mod tests {
             Some(Box::new(FailingConversion {
                 point: FailurePoint::Process,
                 primes: 0,
+                prime_gate: None,
             })),
         );
         wait_for(|| {
@@ -1390,6 +1403,37 @@ mod tests {
             settings.provider,
             runtime.current_latency()
         );
+    }
+
+    #[test]
+    fn reset_during_startup_preroll_is_acknowledged_after_model_reset() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let status = Arc::new(Mutex::new(PluginStatus::new("test")));
+        let mut runtime = PluginRuntime::start_inner(
+            configured_params(0, 0, "sola"),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            status.clone(),
+            &Arc::new(ReloadWaker::default()),
+            RATE,
+            HOP,
+            ProcessMode::Offline,
+            None,
+            Some(Box::new(FailingConversion {
+                point: FailurePoint::Reset,
+                primes: 0,
+                prime_gate: Some((started_tx, release_rx)),
+            })),
+        );
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        runtime.reset();
+        let requested = runtime.state.generation.load(Ordering::Acquire);
+        release_tx.send(()).unwrap();
+        wait_for(|| runtime.state.ready_generation.load(Ordering::Acquire) >= requested);
+        assert_eq!(status.lock().unwrap().summary, "stream reset failed");
+        assert!(!runtime.state.has_converter.load(Ordering::Acquire));
     }
 
     #[derive(Default)]

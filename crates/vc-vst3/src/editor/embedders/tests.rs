@@ -118,13 +118,13 @@ fn ui_download_is_explicit_staged_and_roundtrips_custom_output_and_project_state
     h.get_by_label("Embedder").click();
     h.run_steps(4);
     let mut previous = 0.0;
-    for model in vc_models::catalog() {
+    for model in vc_models::available_catalog() {
         let y = h.get_by_label(&model.label).rect().min.y;
         assert!(y > previous);
         previous = y;
     }
     assert!(h.get_by_label("Custom").rect().min.y > previous);
-    let model = vc_models::find("applio-spin-v2", "0.1.0").unwrap();
+    let model = vc_models::find("applio-japanese-hubert-base", "0.1.1").unwrap();
     h.get_by_label(&model.label).click();
     h.run_steps(4);
     assert!(h.state().jobs.lock().unwrap().is_empty());
@@ -204,6 +204,52 @@ fn ui_cached_selection_checks_locally_reselects_and_repairs_only_after_download_
         .is_disabled());
     assert!(!h.state().editor.dirty.load(Ordering::Relaxed));
     assert!(!h.state().editor.reload.load(Ordering::Relaxed));
+}
+
+#[test]
+fn restored_contentvec_keeps_its_package_until_reselection_is_verified() {
+    let shared = vc_models::find("rvc-hubert-base", "0.1.0").unwrap();
+    for id in ["rvc-fairseq-base", "applio-contentvec"] {
+        let cache = Cache::new();
+        let old = vc_models::find(id, "0.1.0").unwrap();
+        cache.seed(old);
+        cache.seed(shared);
+        let saved = fixture(&cache.0);
+        {
+            let mut settings = saved.editor.params.settings.write().unwrap();
+            settings.embedder = old.model_path(&cache.0);
+            settings.embedder_package = Some(old.selection());
+            settings.embedder_output = None;
+        }
+        let project = saved.editor.params.serialize_fields();
+        let restored = fixture(&cache.0);
+        restored.editor.params.deserialize_fields(&project);
+        let mut h = harness(restored, 880.0);
+        let params = h.state().editor.params.clone();
+        assert!(h.state().jobs.lock().unwrap().is_empty());
+        assert_eq!(params.serialize_fields(), project);
+
+        // Fairseq already has both outputs. Only the old v2-only package
+        // should switch to the shared package on explicit reselection.
+        let target = if id == "applio-contentvec" {
+            shared
+        } else {
+            old
+        };
+        choose(&mut h, "ContentVec");
+        assert_eq!(params.serialize_fields(), project);
+        {
+            let jobs = h.state().jobs.lock().unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert!(jobs[0].cache_only);
+            assert_eq!(jobs[0].model.id, target.id);
+        }
+        finish(&mut h);
+        let settings = params.settings.read().unwrap();
+        assert_eq!(settings.embedder_package, Some(target.selection()));
+        assert_eq!(settings.embedder, target.model_path(&cache.0));
+        assert!(!h.state().editor.reload.load(Ordering::Relaxed));
+    }
 }
 
 #[test]
