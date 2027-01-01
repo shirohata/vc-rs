@@ -12,6 +12,7 @@ mod ui_renderer;
 mod ui_tests;
 
 type CheckResult = Arc<Mutex<Option<Result<(), String>>>>;
+type ModelCheckResult = Arc<Mutex<Option<Result<bool, String>>>>;
 type SupportResult = Arc<Mutex<Option<[Result<(), String>; 2]>>>;
 type RuntimeInspection = Arc<Mutex<Option<Result<bool, String>>>>;
 mod normal;
@@ -39,7 +40,7 @@ pub(super) struct Onboarding {
     packages: packages::Packages,
     step: Option<Step>,
     pub(super) normal: normal::NormalState,
-    pub(super) model_check: Option<(String, CheckResult)>,
+    pub(super) model_check: Option<(String, ModelCheckResult)>,
     support_check: Option<(String, SupportResult)>,
     runtime_check: Option<(String, CheckResult)>,
     runtime_inspection: Option<(String, RuntimeInspection)>,
@@ -54,12 +55,17 @@ fn voice_exists(settings: &GuiSettings) -> bool {
     model_setup::available(&settings.model) && !is_pth_path(&settings.model)
 }
 
-fn support_exists(settings: &GuiSettings) -> bool {
-    model_setup::available(&settings.embedder) && model_setup::available(&settings.f0_model)
+fn support_exists(settings: &GuiSettings, requires_f0: bool) -> bool {
+    model_setup::available(&settings.embedder)
+        && (!requires_f0 || model_setup::available(&settings.f0_model))
 }
 
-fn support_signature(settings: &GuiSettings) -> String {
-    [&settings.embedder, &settings.f0_model]
+fn support_signature(settings: &GuiSettings, requires_f0: bool) -> String {
+    let mut paths = vec![&settings.embedder];
+    if requires_f0 {
+        paths.push(&settings.f0_model);
+    }
+    let files = paths
         .iter()
         .map(|path| {
             let metadata = fs::metadata(path).ok();
@@ -71,7 +77,8 @@ fn support_signature(settings: &GuiSettings) -> String {
             )
         })
         .collect::<Vec<_>>()
-        .join("|")
+        .join("|");
+    format!("f0={requires_f0}|{files}")
 }
 
 impl Onboarding {
@@ -124,8 +131,23 @@ impl Onboarding {
         self.packages.invalidate_application();
     }
 
+    pub(super) fn inspected_has_pitch(&self, path: &str) -> Option<bool> {
+        self.model_check
+            .as_ref()
+            .filter(|(checked, _)| checked == path)
+            .and_then(|(_, state)| match state.lock().unwrap().as_ref() {
+                Some(Ok(has_pitch)) => Some(*has_pitch),
+                _ => None,
+            })
+    }
+
+    pub(super) fn requires_f0(&self, settings: &GuiSettings) -> bool {
+        !matches!(self.inspected_has_pitch(&settings.model), Some(false))
+    }
+
     fn check_support(&mut self, settings: &GuiSettings) -> Option<Result<(), String>> {
-        let signature = support_signature(settings);
+        let requires_f0 = self.requires_f0(settings);
+        let signature = support_signature(settings, requires_f0);
         if self
             .support_check
             .as_ref()
@@ -137,9 +159,13 @@ impl Onboarding {
             let spawned = std::thread::Builder::new()
                 .name("vc-support-check".into())
                 .spawn(move || {
-                    *worker.lock().unwrap() = Some(std::array::from_fn(|i| {
-                        model_setup::validate_support(Path::new(&paths[i]), i)
-                    }));
+                    let embedder = model_setup::validate_support(Path::new(&paths[0]), 0);
+                    let f0 = if requires_f0 {
+                        model_setup::validate_support(Path::new(&paths[1]), 1)
+                    } else {
+                        Ok(())
+                    };
+                    *worker.lock().unwrap() = Some([embedder, f0]);
                 });
             if let Err(error) = spawned {
                 *state.lock().unwrap() = Some([Err(error.to_string()), Err(error.to_string())]);
@@ -153,10 +179,16 @@ impl Onboarding {
             .lock()
             .unwrap()
             .clone()
-            .map(|results| results.into_iter().collect())
+            .map(|results| {
+                if requires_f0 {
+                    results.into_iter().collect()
+                } else {
+                    results[0].clone()
+                }
+            })
     }
 
-    fn check_model(&mut self, path: &str) -> Option<Result<(), String>> {
+    pub(super) fn check_model(&mut self, path: &str) -> Option<Result<bool, String>> {
         if self
             .model_check
             .as_ref()
@@ -169,7 +201,8 @@ impl Onboarding {
                 .name("vc-gui-model-check".into())
                 .spawn(move || {
                     *worker.lock().unwrap() = Some(
-                        vc_core::model_rvc::validate_rvc_model(&source)
+                        vc_core::model_rvc::inspect_rvc_model_info(&source)
+                            .map(|info| info.has_pitch)
                             .map_err(|e| format!("{e:#}")),
                     );
                 });

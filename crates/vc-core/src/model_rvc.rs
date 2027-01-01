@@ -42,7 +42,8 @@ pub use finite::{convert_finite, FiniteChunk, FiniteOutput};
 // `RvcPipelineConfig`; the processor itself stays private to the engine.
 pub use f0_postprocess::F0PostprocessConfig;
 pub use inspect::{
-    inspect_model, read_model_metadata, validate_onnx_model, validate_rvc_model, ModelMetadata,
+    inspect_model, inspect_rvc_model_info, read_model_metadata, validate_onnx_model,
+    validate_rvc_model, ModelMetadata, RvcModelInspection,
 };
 pub use pipeline::{
     F0Config, InputDenoiserConfig, LiveParams, LoadModelRole, LoadProgress, NoiseGateShaping,

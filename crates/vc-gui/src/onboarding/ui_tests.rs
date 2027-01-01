@@ -28,9 +28,9 @@ fn ready_main_fixture(language: text::Language) -> Fixture {
     fixture.app.settings.model = file.clone();
     fixture.app.settings.embedder = file.clone();
     fixture.app.settings.f0_model = file.clone();
-    fixture.app.onboarding.model_check = Some((file, Arc::new(Mutex::new(Some(Ok(()))))));
+    fixture.app.onboarding.model_check = Some((file, Arc::new(Mutex::new(Some(Ok(true))))));
     fixture.app.onboarding.support_check = Some((
-        support_signature(&fixture.app.settings),
+        support_signature(&fixture.app.settings, true),
         Arc::new(Mutex::new(Some([Ok(()), Ok(())]))),
     ));
     fixture
@@ -650,11 +650,11 @@ fn ui_start_does_not_redirect_for_setup_checks() {
             fixture.app.onboarding.support_check = match check_state {
                 0 => None,
                 1 => Some((
-                    support_signature(&fixture.app.settings),
+                    support_signature(&fixture.app.settings, true),
                     Arc::new(Mutex::new(None)),
                 )),
                 _ => Some((
-                    support_signature(&fixture.app.settings),
+                    support_signature(&fixture.app.settings, true),
                     Arc::new(Mutex::new(Some([
                         Err("Test validation failure".into()),
                         Ok(()),
@@ -1392,7 +1392,7 @@ impl Fixture {
             Arc::new(Mutex::new(Some(Ok(())))),
         ));
         onboarding.support_check = Some((
-            support_signature(&settings),
+            support_signature(&settings, true),
             Arc::new(Mutex::new(Some([
                 Err("Missing test support files".into()),
                 Err("Missing test support files".into()),
@@ -1642,10 +1642,10 @@ fn ui_prepared_voice_waits_for_continue_on_preparation() {
         fixture.app.settings.embedder = path.clone();
         fixture.app.settings.f0_model = path.clone();
         fixture.app.onboarding.support_check = Some((
-            support_signature(&fixture.app.settings),
+            support_signature(&fixture.app.settings, true),
             Arc::new(Mutex::new(Some([Ok(()), Ok(())]))),
         ));
-        fixture.app.onboarding.model_check = Some((path, Arc::new(Mutex::new(Some(Ok(()))))));
+        fixture.app.onboarding.model_check = Some((path, Arc::new(Mutex::new(Some(Ok(true))))));
         let mut h = harness(fixture);
         h.get_by_label(language.text(text::NEXT)).click();
         h.run_steps(4);
@@ -1685,7 +1685,7 @@ fn ui_valid_voice_still_requires_shared_files() {
         .to_string_lossy()
         .into_owned();
     fixture.app.settings.model = path.clone();
-    fixture.app.onboarding.model_check = Some((path, Arc::new(Mutex::new(Some(Ok(()))))));
+    fixture.app.onboarding.model_check = Some((path, Arc::new(Mutex::new(Some(Ok(true))))));
     let mut h = harness(fixture);
     h.get_by_label(text::NEXT).click();
     h.run_steps(4);
@@ -1907,4 +1907,48 @@ fn ui_failed_conversion_can_retry_then_cancel_without_changing_model() {
     assert!(h.state().app.pth_convert.is_none());
     assert!(h.state().app.settings.model.is_empty());
     assert!(h.state().app.dirty_since.is_none());
+}
+
+#[test]
+fn ui_non_f0_model_skips_rmvpe_and_disables_pitch_while_preserving_value() {
+    for language in [text::Language::English, text::Language::Japanese] {
+        let mut fixture = Fixture::new(Some(Step::Prepare), EngineState::Stopped);
+        fixture.app.settings.language = language;
+        let path = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        fixture.app.settings.model = path.clone();
+        fixture.app.settings.embedder = path.clone();
+        fixture.app.settings.f0_model.clear();
+        fixture.app.settings.pitch_shift = 5.0;
+        fixture.app.onboarding.model_check = Some((path, Arc::new(Mutex::new(Some(Ok(false))))));
+        fixture.app.onboarding.support_check = Some((
+            support_signature(&fixture.app.settings, false),
+            Arc::new(Mutex::new(Some([
+                Ok(()),
+                Err("Missing RMVPE should be ignored".into()),
+            ]))),
+        ));
+        let mut h = harness(fixture);
+        h.run_steps(4);
+        h.get_by_label(&format!(
+            "{}: {}",
+            language.text("Embedder"),
+            language.text("Ready")
+        ));
+        h.get_by_label(&format!(
+            "{}: {}",
+            language.text("F0 model"),
+            language.text("Not required")
+        ));
+        h.get_by_label(language.text(text::OPEN_MAIN)).click();
+        h.run_steps(4);
+        assert_eq!(h.state().app.onboarding.step, None);
+        assert_eq!(h.state().app.settings.pitch_shift, 5.0);
+        h.get_by_label(
+            language
+                .text("Pitch shift is unavailable for non-F0 models (saved setting preserved)."),
+        );
+    }
 }

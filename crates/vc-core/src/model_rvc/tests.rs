@@ -747,18 +747,19 @@ fn vc_convert_streaming_export_passes_onnx_meta_gatekeepers() {
         let names = io.resolve_rvc_io_names().unwrap();
         assert_eq!(names.feats, "phone");
         assert_eq!(names.p_len, "phone_lengths");
-        assert_eq!(names.pitch, "pitch");
-        assert_eq!(names.pitchf, "pitchf");
+        assert_eq!(names.pitch.as_deref(), Some("pitch"));
+        assert_eq!(names.pitchf.as_deref(), Some("pitchf"));
+        assert!(names.has_pitch);
         assert_eq!(names.sid, "ds");
         assert_eq!(names.audio, "audio");
-        let rnd = names.rnd.expect("rnd input resolved");
+        let rnd = names.rnd.as_ref().expect("rnd input resolved");
         assert_eq!(rnd.name, "rnd");
         assert_eq!(rnd.channels, 8); // tiny fixture inter_channels
         assert_eq!(names.nsf_noise.as_deref(), Some("nsf_noise"));
         assert_eq!(names.phase_in.as_deref(), Some("phase_in"));
         assert_eq!(names.phase_out.as_deref(), Some("streaming_nsf_phase"));
 
-        io.validate_rvc_metadata().unwrap();
+        io.validate_rvc_metadata(&names).unwrap();
         assert_eq!(io.rvc_sample_rate(), Some(40_000));
         assert_eq!(io.feat_channels(&names.feats).unwrap(), 768);
 
@@ -783,7 +784,7 @@ fn vc_convert_webui_export_passes_onnx_meta_gatekeepers() {
         assert_eq!(names.phase_in, None);
         assert_eq!(names.phase_out, None);
 
-        io.validate_rvc_metadata().unwrap();
+        io.validate_rvc_metadata(&names).unwrap();
         assert_eq!(io.rvc_sample_rate(), Some(40_000));
         assert!(io.stream_format().unwrap().is_none());
     });
@@ -991,7 +992,7 @@ fn check_legacy_streaming_session(provider: Provider, pinned: bool) {
                             RvcTensorRtPinnedBinding::new_with_allocators(
                                 session.session.as_ref().unwrap(),
                                 &[1, FRAMES, 768],
-                                &[1, FRAMES],
+                                Some(&[1, FRAMES]),
                                 &shape,
                                 FRAMES as i64,
                                 0,
@@ -1045,8 +1046,8 @@ fn check_legacy_streaming_session(provider: Provider, pinned: bool) {
                             &phone,
                             &[1, FRAMES as i64, 768],
                             FRAMES,
-                            &pitch,
-                            &pitchf,
+                            Some(&pitch),
+                            Some(&pitchf),
                             0,
                             Some(&rnd),
                             Some(&noise),
@@ -1397,8 +1398,8 @@ fn vc_convert_real_model_matches_reference() {
     // fixture, and run under ORT CPU.
     with_temp_model("convert-real", &conversion.onnx_bytes, |path| {
         let io = super::onnx_meta::read_model_io(path).unwrap();
-        io.resolve_rvc_io_names().unwrap();
-        io.validate_rvc_metadata().unwrap();
+        let names = io.resolve_rvc_io_names().unwrap();
+        io.validate_rvc_metadata(&names).unwrap();
         assert!(io.stream_format().unwrap().is_some());
     });
 
@@ -1441,8 +1442,8 @@ fn vc_convert_real_model_matches_reference() {
         ort::inputs![
             names.feats.clone() => Tensor::from_array(([1usize, phone_len, 768], phone)).unwrap(),
             names.p_len.clone() => Tensor::from_array(([1usize], vec![phone_len as i64])).unwrap(),
-            names.pitch.clone() => Tensor::from_array(([1usize, phone_len], vec![120i64; phone_len])).unwrap(),
-            names.pitchf.clone() => Tensor::from_array(([1usize, phone_len], vec![160.0f32; phone_len])).unwrap(),
+            names.pitch.clone().unwrap() => Tensor::from_array(([1usize, phone_len], vec![120i64; phone_len])).unwrap(),
+            names.pitchf.clone().unwrap() => Tensor::from_array(([1usize, phone_len], vec![160.0f32; phone_len])).unwrap(),
             names.sid.clone() => Tensor::from_array(([1usize], vec![0i64])).unwrap(),
             names.rnd.as_ref().unwrap().name.clone() => Tensor::from_array(([1usize, rnd, phone_len], vec![0.1f32; rnd * phone_len])).unwrap(),
             names.nsf_noise.clone().unwrap() => Tensor::from_array(([1usize, audio_len, 1], vec![0.0f32; audio_len])).unwrap(),
@@ -1537,7 +1538,7 @@ fn check_applio_backend(provider: Provider, pinned: bool) {
                     RvcTensorRtPinnedBinding::new_with_allocators(
                         session.session.as_ref().unwrap(),
                         &[1, FRAMES, 768],
-                        &[1, FRAMES],
+                        Some(&[1, FRAMES]),
                         &shape,
                         FRAMES as i64,
                         0,
@@ -1574,8 +1575,8 @@ fn check_applio_backend(provider: Provider, pinned: bool) {
                         &phone,
                         &[1, FRAMES as i64, 768],
                         FRAMES,
-                        &pitch,
-                        &f0,
+                        Some(&pitch),
+                        Some(&f0),
                         0,
                         Some(&rnd),
                         Some(&noise),
@@ -1676,8 +1677,8 @@ fn check_applio_backend(provider: Provider, pinned: bool) {
                             &phone,
                             &[1, FRAMES as i64, 768],
                             FRAMES,
-                            &pitch,
-                            &f0,
+                            Some(&pitch),
+                            Some(&f0),
                             0,
                             Some(&rnd),
                             Some(&noise),
@@ -1754,4 +1755,636 @@ fn real_model_frame_hop(onnx_bytes: &[u8]) -> usize {
             .map(|s| s.frame_hop)
             .unwrap_or(400)
     })
+}
+
+fn pb_varint(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        out.push(byte | if value > 0 { 0x80 } else { 0 });
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn pb_bytes(field: u64, value: &[u8], out: &mut Vec<u8>) {
+    pb_varint((field << 3) | 2, out);
+    pb_varint(value.len() as u64, out);
+    out.extend_from_slice(value);
+}
+
+fn pb_int(field: u64, value: u64, out: &mut Vec<u8>) {
+    pb_varint(field << 3, out);
+    pb_varint(value, out);
+}
+
+fn onnx_value_info(name: &str, elem_type: u64, dims: &[Option<u64>]) -> Vec<u8> {
+    let mut shape = Vec::new();
+    for dim in dims {
+        let mut d = Vec::new();
+        match dim {
+            Some(v) => pb_int(1, *v, &mut d),
+            None => pb_bytes(2, b"dyn", &mut d),
+        }
+        pb_bytes(1, &d, &mut shape);
+    }
+    let mut tensor_type = Vec::new();
+    pb_int(1, elem_type, &mut tensor_type);
+    pb_bytes(2, &shape, &mut tensor_type);
+    let mut type_proto = Vec::new();
+    pb_bytes(1, &tensor_type, &mut type_proto);
+    let mut vi = Vec::new();
+    pb_bytes(1, name.as_bytes(), &mut vi);
+    pb_bytes(2, &type_proto, &mut vi);
+    vi
+}
+
+fn onnx_metadata_entry(key: &str, value: &str) -> Vec<u8> {
+    let mut entry = Vec::new();
+    pb_bytes(1, key.as_bytes(), &mut entry);
+    pb_bytes(2, value.as_bytes(), &mut entry);
+    entry
+}
+
+fn build_meta_only_rvc_model(
+    pitch_name: Option<&str>,
+    pitchf_name: Option<&str>,
+    rnd_channels: Option<u64>,
+    metadata_json: Option<&str>,
+) -> Vec<u8> {
+    let mut graph = Vec::new();
+    pb_bytes(2, b"meta_test", &mut graph);
+    pb_bytes(
+        11,
+        &onnx_value_info("phone", 1, &[Some(1), None, Some(768)]),
+        &mut graph,
+    );
+    pb_bytes(
+        11,
+        &onnx_value_info("phone_lengths", 7, &[Some(1)]),
+        &mut graph,
+    );
+    if let Some(name) = pitch_name {
+        pb_bytes(11, &onnx_value_info(name, 7, &[Some(1), None]), &mut graph);
+    }
+    if let Some(name) = pitchf_name {
+        pb_bytes(11, &onnx_value_info(name, 1, &[Some(1), None]), &mut graph);
+    }
+    pb_bytes(11, &onnx_value_info("ds", 7, &[Some(1)]), &mut graph);
+    if let Some(ch) = rnd_channels {
+        pb_bytes(
+            11,
+            &onnx_value_info("rnd", 1, &[Some(1), Some(ch), None]),
+            &mut graph,
+        );
+    }
+    pb_bytes(
+        12,
+        &onnx_value_info("audio", 1, &[Some(1), Some(1), None]),
+        &mut graph,
+    );
+    let mut model = Vec::new();
+    pb_int(1, 8, &mut model);
+    pb_bytes(7, &graph, &mut model);
+    if let Some(json) = metadata_json {
+        pb_bytes(14, &onnx_metadata_entry("metadata", json), &mut model);
+    }
+    model
+}
+
+#[test]
+fn resolve_rvc_io_names_enforces_f0_truth_table_and_aliases() {
+    use super::onnx_meta::{read_model_io, RvcIoNames};
+    use super::tensorrt::TensorRtSessionProfile;
+
+    let cases = [
+        // 1. Both pitch+pitchf, metadata f0=1/true -> Ok(true)
+        (
+            Some("pitch"),
+            Some("pitchf"),
+            Some(r#"{"f0": 1, "sr": 40000}"#),
+            Some(true),
+        ),
+        (
+            Some("pitch"),
+            Some("pitchf"),
+            Some(r#"{"f0":true,"sr":40000}"#),
+            Some(true),
+        ),
+        // 2. Both pitch+pitchf, metadata absent or no f0 key -> Ok(true)
+        (Some("pitch"), Some("pitchf"), None, Some(true)),
+        (
+            Some("pitch"),
+            Some("pitchf"),
+            Some(r#"{"sr": 40000}"#),
+            Some(true),
+        ),
+        // 3. Both pitch+pitchf, metadata f0=0/false -> Err (contradiction)
+        (
+            Some("pitch"),
+            Some("pitchf"),
+            Some(r#"{"f0": 0, "sr": 40000}"#),
+            None,
+        ),
+        (
+            Some("pitch"),
+            Some("pitchf"),
+            Some(r#"{"f0":false,"sr":40000}"#),
+            None,
+        ),
+        // 4. Neither pitch nor pitchf, metadata f0=0/false -> Ok(false)
+        (None, None, Some(r#"{"f0": 0, "sr": 40000}"#), Some(false)),
+        (None, None, Some(r#"{"f0":false,"sr":40000}"#), Some(false)),
+        // 5. Neither pitch nor pitchf, metadata absent or no f0 key -> Ok(false)
+        (None, None, None, Some(false)),
+        (None, None, Some(r#"{"sr": 40000}"#), Some(false)),
+        // 6. Neither pitch nor pitchf, metadata f0=1/true -> Err (contradiction)
+        (None, None, Some(r#"{"f0": 1, "sr": 40000}"#), None),
+        (None, None, Some(r#"{"f0":true,"sr":40000}"#), None),
+        // 7. Only pitch present -> Err
+        (Some("pitch"), None, None, None),
+        (Some("pitch"), None, Some(r#"{"f0": 1}"#), None),
+        // 8. Only pitchf present -> Err
+        (None, Some("pitchf"), None, None),
+        (None, Some("pitchf"), Some(r#"{"f0": 0}"#), None),
+        // Exact token matching: "f0":10 must not match "f0":1
+        (None, None, Some(r#"{"f0": 10, "sr": 40000}"#), Some(false)),
+        // F0-enabled nsff0 alias
+        (
+            Some("pitch"),
+            Some("nsff0"),
+            Some(r#"{"f0": 1}"#),
+            Some(true),
+        ),
+    ];
+
+    for (idx, (pitch, pitchf, meta, expected)) in cases.into_iter().enumerate() {
+        let bytes = build_meta_only_rvc_model(pitch, pitchf, None, meta);
+        with_temp_model(&format!("f0-truth-{idx}"), &bytes, |path| {
+            let io = read_model_io(path).unwrap();
+            let result = io.resolve_rvc_io_names();
+            match expected {
+                Some(has_pitch) => {
+                    let names = result.unwrap_or_else(|e| panic!("case {idx} failed: {e:#}"));
+                    assert_eq!(names.has_pitch, has_pitch, "case {idx}");
+                    assert_eq!(names.pitch.is_some(), has_pitch, "case {idx}");
+                    assert_eq!(names.pitchf.is_some(), has_pitch, "case {idx}");
+                    if has_pitch {
+                        assert_eq!(names.pitch.as_deref(), pitch, "case {idx}");
+                        assert_eq!(names.pitchf.as_deref(), pitchf, "case {idx}");
+                    }
+                }
+                None => {
+                    assert!(result.is_err(), "case {idx} should fail");
+                }
+            }
+        });
+    }
+
+    // Non-F0 with and without `rnd` input
+    for rnd_ch in [None, Some(192)] {
+        let bytes =
+            build_meta_only_rvc_model(None, None, rnd_ch, Some(r#"{"f0": 0, "sr": 40000}"#));
+        with_temp_model(
+            &format!("f0-disabled-rnd-{}", rnd_ch.unwrap_or(0)),
+            &bytes,
+            |path| {
+                let io = read_model_io(path).unwrap();
+                let names = io.resolve_rvc_io_names().unwrap();
+                assert!(!names.has_pitch);
+                assert_eq!(
+                    names.rnd.as_ref().map(|r| r.channels),
+                    rnd_ch.map(|c| c as i64)
+                );
+                let profile = TensorRtSessionProfile::rvc(64, 768, &names, None);
+                assert!(!profile
+                    .fixed_inputs
+                    .iter()
+                    .any(|s| s.name == "pitch" || s.name == "pitchf"));
+                assert!(profile.fixed_inputs.iter().any(|s| s.name == "phone"));
+                assert_eq!(
+                    profile.fixed_inputs.iter().any(|s| s.name == "rnd"),
+                    rnd_ch.is_some()
+                );
+            },
+        );
+    }
+
+    // Canonical non-F0 profile omits pitch and pitchf while retaining feats
+    let no_f0_profile = TensorRtSessionProfile::rvc(64, 768, &RvcIoNames::canonical_no_f0(), None);
+    let input_names: Vec<&str> = no_f0_profile
+        .fixed_inputs
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(input_names, vec!["feats"]);
+}
+
+#[cfg(feature = "ort")]
+fn onnx_opset(version: u64) -> Vec<u8> {
+    let mut opset = Vec::new();
+    pb_bytes(1, b"", &mut opset);
+    pb_int(2, version, &mut opset);
+    opset
+}
+
+#[cfg(feature = "ort")]
+fn onnx_initializer_raw(name: &str, elem_type: u64, dims: &[u64], raw: &[u8]) -> Vec<u8> {
+    let mut tensor = Vec::new();
+    for &d in dims {
+        pb_int(1, d, &mut tensor);
+    }
+    pb_int(2, elem_type, &mut tensor);
+    pb_bytes(8, name.as_bytes(), &mut tensor);
+    pb_bytes(9, raw, &mut tensor);
+    tensor
+}
+
+#[cfg(feature = "ort")]
+fn onnx_attr_int(name: &str, value: i64) -> Vec<u8> {
+    let mut attr = Vec::new();
+    pb_bytes(1, name.as_bytes(), &mut attr);
+    pb_int(3, value as u64, &mut attr);
+    pb_int(20, 2, &mut attr); // INT
+    attr
+}
+
+#[cfg(feature = "ort")]
+fn onnx_attr_ints(name: &str, values: &[i64]) -> Vec<u8> {
+    let mut attr = Vec::new();
+    pb_bytes(1, name.as_bytes(), &mut attr);
+    for &v in values {
+        pb_int(8, v as u64, &mut attr); // AttributeProto.ints
+    }
+    pb_int(20, 7, &mut attr); // INTS
+    attr
+}
+
+#[cfg(feature = "ort")]
+fn onnx_node(inputs: &[&str], outputs: &[&str], op_type: &str, attrs: &[Vec<u8>]) -> Vec<u8> {
+    let mut node = Vec::new();
+    for inp in inputs {
+        pb_bytes(1, inp.as_bytes(), &mut node);
+    }
+    for out in outputs {
+        pb_bytes(2, out.as_bytes(), &mut node);
+    }
+    pb_bytes(4, op_type.as_bytes(), &mut node);
+    for attr in attrs {
+        pb_bytes(5, attr, &mut node);
+    }
+    node
+}
+
+#[cfg(feature = "ort")]
+fn synthetic_contentvec_onnx() -> Vec<u8> {
+    let mut graph = Vec::new();
+    pb_bytes(2, b"synthetic_contentvec", &mut graph);
+    pb_bytes(
+        11,
+        &onnx_value_info("audio", 1, &[Some(1), None]),
+        &mut graph,
+    );
+    pb_bytes(
+        12,
+        &onnx_value_info("unit12", 1, &[Some(1), None, Some(768)]),
+        &mut graph,
+    );
+
+    let axes_raw = 1_i64.to_le_bytes();
+    pb_bytes(
+        5,
+        &onnx_initializer_raw("axes_1", 7, &[1], &axes_raw),
+        &mut graph,
+    );
+    let mut w_raw = Vec::with_capacity(400 * 4);
+    for _ in 0..400 {
+        w_raw.extend_from_slice(&(1.0f32 / 400.0).to_le_bytes());
+    }
+    pb_bytes(
+        5,
+        &onnx_initializer_raw("conv_w", 1, &[1, 1, 400], &w_raw),
+        &mut graph,
+    );
+    let mut repeats_raw = Vec::with_capacity(24);
+    for r in [1_i64, 1, 768] {
+        repeats_raw.extend_from_slice(&r.to_le_bytes());
+    }
+    pb_bytes(
+        5,
+        &onnx_initializer_raw("repeats_768", 7, &[3], &repeats_raw),
+        &mut graph,
+    );
+
+    pb_bytes(
+        1,
+        &onnx_node(&["audio", "axes_1"], &["audio_3d"], "Unsqueeze", &[]),
+        &mut graph,
+    );
+    pb_bytes(
+        1,
+        &onnx_node(
+            &["audio_3d", "conv_w"],
+            &["conv_out"],
+            "Conv",
+            &[onnx_attr_ints("strides", &[320])],
+        ),
+        &mut graph,
+    );
+    pb_bytes(
+        1,
+        &onnx_node(
+            &["conv_out"],
+            &["t_out"],
+            "Transpose",
+            &[onnx_attr_ints("perm", &[0, 2, 1])],
+        ),
+        &mut graph,
+    );
+    pb_bytes(
+        1,
+        &onnx_node(&["t_out", "repeats_768"], &["unit12"], "Tile", &[]),
+        &mut graph,
+    );
+
+    let mut model = Vec::new();
+    pb_int(1, 8, &mut model);
+    pb_bytes(7, &graph, &mut model);
+    pb_bytes(8, &onnx_opset(17), &mut model);
+    model
+}
+
+#[cfg(feature = "ort")]
+fn synthetic_rvc_onnx(with_pitch: bool) -> Vec<u8> {
+    let mut graph = Vec::new();
+    pb_bytes(2, b"synthetic_rvc", &mut graph);
+    pb_bytes(
+        11,
+        &onnx_value_info("phone", 1, &[Some(1), None, Some(768)]),
+        &mut graph,
+    );
+    pb_bytes(
+        11,
+        &onnx_value_info("phone_lengths", 7, &[Some(1)]),
+        &mut graph,
+    );
+    if with_pitch {
+        pb_bytes(
+            11,
+            &onnx_value_info("pitch", 7, &[Some(1), None]),
+            &mut graph,
+        );
+        pb_bytes(
+            11,
+            &onnx_value_info("pitchf", 1, &[Some(1), None]),
+            &mut graph,
+        );
+    }
+    pb_bytes(11, &onnx_value_info("ds", 7, &[Some(1)]), &mut graph);
+    pb_bytes(
+        12,
+        &onnx_value_info("audio", 1, &[Some(1), Some(1), None]),
+        &mut graph,
+    );
+
+    let mut repeats_raw = Vec::with_capacity(24);
+    for r in [1_i64, 1, 400] {
+        repeats_raw.extend_from_slice(&r.to_le_bytes());
+    }
+    pb_bytes(
+        5,
+        &onnx_initializer_raw("repeats_400", 7, &[3], &repeats_raw),
+        &mut graph,
+    );
+    let mut shape_raw = Vec::with_capacity(24);
+    for s in [1_i64, 1, -1] {
+        shape_raw.extend_from_slice(&s.to_le_bytes());
+    }
+    pb_bytes(
+        5,
+        &onnx_initializer_raw("out_shape", 7, &[3], &shape_raw),
+        &mut graph,
+    );
+    pb_bytes(
+        5,
+        &onnx_initializer_raw("plen_scale", 1, &[1], &0.0001_f32.to_le_bytes()),
+        &mut graph,
+    );
+    pb_bytes(
+        5,
+        &onnx_initializer_raw("zero_f", 1, &[1], &0.0_f32.to_le_bytes()),
+        &mut graph,
+    );
+
+    pb_bytes(
+        1,
+        &onnx_node(
+            &["phone"],
+            &["phone_mean"],
+            "ReduceMean",
+            &[onnx_attr_ints("axes", &[2]), onnx_attr_int("keepdims", 1)],
+        ),
+        &mut graph,
+    );
+    pb_bytes(
+        1,
+        &onnx_node(&["phone_mean", "repeats_400"], &["tiled"], "Tile", &[]),
+        &mut graph,
+    );
+    pb_bytes(
+        1,
+        &onnx_node(&["tiled", "out_shape"], &["audio_base"], "Reshape", &[]),
+        &mut graph,
+    );
+    pb_bytes(
+        1,
+        &onnx_node(
+            &["phone_lengths"],
+            &["plen_f"],
+            "Cast",
+            &[onnx_attr_int("to", 1)],
+        ),
+        &mut graph,
+    );
+    pb_bytes(
+        1,
+        &onnx_node(&["plen_f", "plen_scale"], &["plen_bias"], "Mul", &[]),
+        &mut graph,
+    );
+    pb_bytes(
+        1,
+        &onnx_node(&["ds"], &["ds_f"], "Cast", &[onnx_attr_int("to", 1)]),
+        &mut graph,
+    );
+    pb_bytes(
+        1,
+        &onnx_node(&["ds_f", "zero_f"], &["ds_zero"], "Mul", &[]),
+        &mut graph,
+    );
+    pb_bytes(
+        1,
+        &onnx_node(&["audio_base", "plen_bias"], &["audio_b"], "Add", &[]),
+        &mut graph,
+    );
+    let last_audio = if with_pitch { "audio_c" } else { "audio" };
+    pb_bytes(
+        1,
+        &onnx_node(&["audio_b", "ds_zero"], &[last_audio], "Add", &[]),
+        &mut graph,
+    );
+    if with_pitch {
+        pb_bytes(
+            1,
+            &onnx_node(&["pitch"], &["pitch_f"], "Cast", &[onnx_attr_int("to", 1)]),
+            &mut graph,
+        );
+        pb_bytes(
+            1,
+            &onnx_node(&["pitch_f", "pitchf"], &["p_sum"], "Add", &[]),
+            &mut graph,
+        );
+        pb_bytes(
+            1,
+            &onnx_node(&["p_sum", "zero_f"], &["p_zero"], "Mul", &[]),
+            &mut graph,
+        );
+        pb_bytes(
+            1,
+            &onnx_node(&["audio_c", "p_zero"], &["audio"], "Add", &[]),
+            &mut graph,
+        );
+    }
+
+    let mut model = Vec::new();
+    pb_int(1, 8, &mut model);
+    pb_bytes(7, &graph, &mut model);
+    pb_bytes(8, &onnx_opset(17), &mut model);
+    let meta = if with_pitch {
+        r#"{"f0": 1, "samplingRate": 40000}"#
+    } else {
+        r#"{"f0": 0, "samplingRate": 40000}"#
+    };
+    pb_bytes(14, &onnx_metadata_entry("metadata", meta), &mut model);
+    model
+}
+
+#[cfg(feature = "ort")]
+#[test]
+fn non_f0_rvc_pipeline_runs_end_to_end_and_f0_model_still_requires_rmvpe() {
+    use super::api::VoiceModel;
+    use super::pipeline::{F0Config, OutputDynamicsConfig, RvcPipeline, RvcPipelineConfig};
+    use crate::model_rvc::NoiseGateShaping;
+    use std::time::Duration;
+
+    let embedder_bytes = synthetic_contentvec_onnx();
+    let no_f0_bytes = synthetic_rvc_onnx(false);
+    let f0_bytes = synthetic_rvc_onnx(true);
+
+    with_temp_model("syn-contentvec", &embedder_bytes, |embedder_path| {
+        with_temp_model("syn-rvc-no-f0", &no_f0_bytes, |no_f0_path| {
+            let mut pipeline = RvcPipeline::load(RvcPipelineConfig {
+                model: no_f0_path,
+                embedder: embedder_path,
+                embedder_output: Some("unit12"),
+                f0_model: None,
+                provider: Provider::Cpu,
+                gpu_priority: super::GpuPriority::High,
+                gpu_device_id: 0,
+                sample_rate: 16_000,
+                chunk_samples: 8_000,
+                speaker_id: 0,
+                pitch_shift: 7.0,
+                f0: F0Config::default(),
+                input_gain: 1.0,
+                noise_gate_enabled: false,
+                noise_gate_threshold: 0.01,
+                noise_gate_shaping: NoiseGateShaping::default(),
+                output_extra_ms: 100,
+                volume_excluded_ms: 80,
+                extra_convert_ms: 100,
+                output_gain: 1.0,
+                output_dynamics: OutputDynamicsConfig {
+                    rms_mix_rate: 1.0,
+                    ..OutputDynamicsConfig::default()
+                },
+                progress: None,
+            })
+            .unwrap();
+            assert!(!pipeline.has_pitch());
+
+            let input = vec![0.0_f32; 8_000];
+            let mut out_audio = Vec::new();
+            let mut out_pitchf = vec![123.0_f32, 456.0_f32];
+            let output = pipeline
+                .process(&input, 16_000, &mut out_audio, &mut out_pitchf)
+                .unwrap();
+
+            assert!(!out_audio.is_empty());
+            assert!(out_audio.iter().all(|s| s.is_finite()));
+            // Zero input -> phone_mean == 0, so output equals p_len * 0.0001.
+            // Checking the exact value verifies the real feature frame count was bound to p_len.
+            assert!(output.feature_frames > 0);
+            let expected_bias = output.feature_frames as f32 * 0.0001;
+            assert!(
+                out_audio.iter().all(|&s| (s - expected_bias).abs() < 1e-5),
+                "expected p_len bias {expected_bias}, got first sample {:?}",
+                out_audio.first()
+            );
+            assert!(out_pitchf.is_empty(), "non-F0 must clear out_pitchf");
+            assert_eq!(output.pitch_time, Duration::ZERO);
+            assert_eq!(output.pitch_frames, 0);
+            assert_eq!(output.voiced_ratio, 0.0);
+
+            // Run a second chunk with a non-silent 220 Hz sine to exercise streaming continuity.
+            let sine: Vec<f32> = (0..8_000)
+                .map(|i| (std::f32::consts::TAU * 220.0 * i as f32 / 16_000.0).sin() * 0.1)
+                .collect();
+            out_pitchf.extend_from_slice(&[789.0]);
+            let output2 = pipeline
+                .process(&sine, 16_000, &mut out_audio, &mut out_pitchf)
+                .unwrap();
+            assert!(!out_audio.is_empty());
+            assert!(out_audio.iter().all(|s| s.is_finite()));
+            assert!(out_pitchf.is_empty(), "non-F0 must clear out_pitchf");
+            assert_eq!(output2.pitch_time, Duration::ZERO);
+            assert_eq!(output2.pitch_frames, 0);
+            assert_eq!(output2.voiced_ratio, 0.0);
+        });
+
+        with_temp_model("syn-rvc-f0", &f0_bytes, |f0_path| {
+            let err = match RvcPipeline::load(RvcPipelineConfig {
+                model: f0_path,
+                embedder: embedder_path,
+                embedder_output: Some("unit12"),
+                f0_model: None,
+                provider: Provider::Cpu,
+                gpu_priority: super::GpuPriority::High,
+                gpu_device_id: 0,
+                sample_rate: 16_000,
+                chunk_samples: 8_000,
+                speaker_id: 0,
+                pitch_shift: 0.0,
+                f0: F0Config::default(),
+                input_gain: 1.0,
+                noise_gate_enabled: false,
+                noise_gate_threshold: 0.01,
+                noise_gate_shaping: NoiseGateShaping::default(),
+                output_extra_ms: 100,
+                volume_excluded_ms: 80,
+                extra_convert_ms: 100,
+                output_gain: 1.0,
+                output_dynamics: OutputDynamicsConfig::default(),
+                progress: None,
+            }) {
+                Ok(_) => panic!("F0-enabled model must fail without f0_model"),
+                Err(err) => err,
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("F0") || msg.contains("RMVPE"),
+                "unexpected error message: {msg}"
+            );
+        });
+    });
 }

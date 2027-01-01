@@ -189,7 +189,7 @@ impl Default for RealtimeConfig {
 
 impl RealtimeConfig {
     fn has_complete_model_set(&self) -> bool {
-        self.model.is_some() && self.embedder.is_some() && self.f0_model.is_some()
+        self.model.is_some() && self.embedder.is_some()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -225,10 +225,8 @@ impl RealtimeConfig {
         validate_unit_interval("noise gate floor", self.noise_gate_shaping.floor)?;
         validate_non_negative_f32("target output RMS", self.output_dynamics.target_output_rms)?;
         validate_non_negative_f32("max output gain", self.output_dynamics.max_output_gain)?;
-        if !self.passthrough
-            && (self.model.is_none() || self.embedder.is_none() || self.f0_model.is_none())
-        {
-            bail!("model, embedder, and F0 model are required");
+        if !self.passthrough && (self.model.is_none() || self.embedder.is_none()) {
+            bail!("model and embedder are required");
         }
         if self.denoiser_mode == DenoiserMode::Gtcrn && self.gtcrn_model_dir.is_none() {
             bail!("GTCRN denoiser requires a model directory (gtcrn_model_dir)");
@@ -276,7 +274,7 @@ impl RealtimeConfig {
             model: self.model.as_ref().expect("validated"),
             embedder: self.embedder.as_ref().expect("validated"),
             embedder_output: self.embedder_output.as_deref(),
-            f0_model: self.f0_model.as_ref().expect("validated"),
+            f0_model: self.f0_model.as_deref(),
             provider: self.provider,
             gpu_priority: self.gpu_priority,
             gpu_device_id: self.gpu_device_id,
@@ -2029,6 +2027,18 @@ mod tests {
         }
         .validate()
         .is_ok());
+    }
+
+    #[test]
+    fn validation_allows_missing_f0_model_when_voice_and_embedder_are_set() {
+        let config = RealtimeConfig {
+            model: Some(PathBuf::from("non-f0.onnx")),
+            embedder: Some(PathBuf::from("embedder.onnx")),
+            f0_model: None,
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok());
+        assert!(config.has_complete_model_set());
     }
 
     #[test]

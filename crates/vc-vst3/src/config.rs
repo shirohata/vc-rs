@@ -112,12 +112,13 @@ impl Default for PluginConfig {
 }
 
 impl PluginConfig {
-    /// True when all three required model paths are set. When false the plugin
-    /// runs in silent mode (the worker never loads a pipeline).
+    /// True when the required voice and embedder model paths are set.
+    /// F0/RMVPE is optional here because F0-disabled RVC models do not require
+    /// it; `RvcPipeline::load` validates pitch-guidance requirements on the
+    /// worker thread. When false the plugin runs in silent mode (the worker
+    /// never loads a pipeline).
     pub fn has_models(&self) -> bool {
-        !self.model.as_os_str().is_empty()
-            && !self.embedder.as_os_str().is_empty()
-            && !self.f0_model.as_os_str().is_empty()
+        !self.model.as_os_str().is_empty() && !self.embedder.as_os_str().is_empty()
     }
 
     pub fn provider(&self) -> Provider {
@@ -349,6 +350,31 @@ mod tests {
         assert_eq!(config.gpu_priority(), GpuPriority::Normal);
         let config: PluginConfig = toml::from_str("gpu_device_id = 2").unwrap();
         assert_eq!(config.gpu_device_id, 2);
+    }
+
+    #[test]
+    fn has_models_allows_missing_f0_model_only_when_voice_and_embedder_are_set() {
+        let empty = PluginConfig::default();
+        assert!(!empty.has_models());
+
+        let voice_only = PluginConfig {
+            model: "voice.onnx".into(),
+            ..Default::default()
+        };
+        assert!(!voice_only.has_models());
+
+        let embedder_only = PluginConfig {
+            embedder: "embedder.onnx".into(),
+            ..Default::default()
+        };
+        assert!(!embedder_only.has_models());
+
+        let no_f0 = PluginConfig {
+            model: "voice.onnx".into(),
+            embedder: "embedder.onnx".into(),
+            ..Default::default()
+        };
+        assert!(no_f0.has_models());
     }
 
     #[test]

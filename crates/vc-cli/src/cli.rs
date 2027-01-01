@@ -354,7 +354,7 @@ pub struct WavArgs {
     #[arg(long)]
     pub embedder_output: Option<String>,
     #[arg(long)]
-    pub f0_model: PathBuf,
+    pub f0_model: Option<PathBuf>,
     #[arg(long)]
     pub input: PathBuf,
     #[arg(long)]
@@ -556,9 +556,7 @@ impl RunArgs {
     }
 
     pub fn validate_conversion_options(&self) -> Result<(), String> {
-        if !self.passthrough
-            || (self.model.is_some() && self.embedder.is_some() && self.f0_model.is_some())
-        {
+        if !self.passthrough || (self.model.is_some() && self.embedder.is_some()) {
             validate_rvc_chunk_ms(self.chunk_ms).map_err(|err| err.to_string())?;
         }
         validate_common_conversion_options(
@@ -1289,6 +1287,43 @@ mod tests {
             panic!("expected run command");
         };
         assert!(args.validate_conversion_options().is_err());
+    }
+
+    #[test]
+    fn run_and_wav_accept_missing_f0_model() {
+        let run_cli = Cli::try_parse_from([
+            "vc-rs",
+            "run",
+            "--model",
+            "non-f0.onnx",
+            "--embedder",
+            "embedder.onnx",
+        ])
+        .unwrap();
+        let Command::Run(run_args) = run_cli.command else {
+            panic!("expected run command");
+        };
+        assert!(run_args.f0_model.is_none());
+        assert!(run_args.validate_conversion_options().is_ok());
+
+        let wav_cli = Cli::try_parse_from([
+            "vc-rs",
+            "wav",
+            "--model",
+            "non-f0.onnx",
+            "--embedder",
+            "embedder.onnx",
+            "--input",
+            "input.wav",
+            "--output",
+            "output.wav",
+        ])
+        .unwrap();
+        let Command::Wav(wav_args) = wav_cli.command else {
+            panic!("expected wav command");
+        };
+        assert!(wav_args.f0_model.is_none());
+        assert!(wav_args.validate_conversion_options().is_ok());
     }
 
     #[test]

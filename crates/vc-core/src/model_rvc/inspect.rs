@@ -166,6 +166,8 @@ pub(super) struct RvcModelInfo {
     /// to every binding site so vcclient, RVC WebUI, and third-party converter
     /// exports all load.
     pub(super) io_names: RvcIoNames,
+    /// Whether this model requires F0 guidance (`pitch`/`pitchf` inputs and RMVPE).
+    pub(super) has_pitch: bool,
     /// The model's native audio sample rate from metadata `samplingRate`, when
     /// recorded. `None` means unknown; the pipeline falls back to the default
     /// `RVC_SAMPLE_RATE`. Threaded so the convert/output windows are sized at the
@@ -174,6 +176,16 @@ pub(super) struct RvcModelInfo {
     /// Streaming-export descriptor (NSF phase / `nsf_noise` contract), or `None`
     /// for a conventional RVC export. Drives the streaming time state.
     pub(super) stream: Option<StreamFormat>,
+}
+
+/// Public summary of a validated RVC ONNX model, returned without loading a
+/// GPU runtime. Call from a background worker: the protobuf reader reads the
+/// full model file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RvcModelInspection {
+    pub has_pitch: bool,
+    pub expected_feat_channels: i64,
+    pub sample_rate: Option<u32>,
 }
 
 pub(super) fn inspect_contentvec_input_name(
@@ -197,14 +209,23 @@ pub(super) fn inspect_rvc_model(path: &Path) -> Result<RvcModelInfo> {
     let io = read_model_io(path)?;
     let io_names = io.resolve_rvc_io_names()?;
     let expected_feat_channels = io.feat_channels(&io_names.feats)?;
-    io.validate_rvc_metadata()?;
     let rvc_sample_rate = io.rvc_sample_rate();
     let stream = io.stream_format()?;
+    let has_pitch = io_names.has_pitch;
     let rnd_desc = io_names
         .rnd
         .as_ref()
         .map(|rnd| format!("{}[1,{},frames]", rnd.name, rnd.channels))
         .unwrap_or_else(|| "none".to_string());
+    let pitch_desc = if has_pitch {
+        format!(
+            "pitch={},pitchf={}",
+            io_names.pitch.as_deref().unwrap_or("none"),
+            io_names.pitchf.as_deref().unwrap_or("none")
+        )
+    } else {
+        "disabled".to_string()
+    };
     let stream_desc = stream
         .as_ref()
         .map(|stream| {
@@ -215,13 +236,12 @@ pub(super) fn inspect_rvc_model(path: &Path) -> Result<RvcModelInfo> {
         })
         .unwrap_or_else(|| "none".to_string());
     info!(
-        "inspected RVC model: {} inputs=[{},{},{},{},{}] rnd={} output={} feat_channels={} sample_rate={} stream={}",
+        "inspected RVC model: {} inputs=[{},{},{}] pitch={} rnd={} output={} feat_channels={} sample_rate={} stream={}",
         path.display(),
         io_names.feats,
         io_names.p_len,
-        io_names.pitch,
-        io_names.pitchf,
         io_names.sid,
+        pitch_desc,
         rnd_desc,
         io_names.audio,
         expected_feat_channels,
@@ -233,8 +253,21 @@ pub(super) fn inspect_rvc_model(path: &Path) -> Result<RvcModelInfo> {
     Ok(RvcModelInfo {
         expected_feat_channels,
         io_names,
+        has_pitch,
         rvc_sample_rate,
         stream,
+    })
+}
+
+/// Structural preflight for model pickers and capability queries, without
+/// loading a GPU runtime. Call on a worker: the shared inspector reads the
+/// entire ONNX file.
+pub fn inspect_rvc_model_info(path: &Path) -> Result<RvcModelInspection> {
+    let info = inspect_rvc_model(path)?;
+    Ok(RvcModelInspection {
+        has_pitch: info.has_pitch,
+        expected_feat_channels: info.expected_feat_channels,
+        sample_rate: info.rvc_sample_rate,
     })
 }
 

@@ -6,7 +6,7 @@
 //! the result back to the host sample rate. Inference and allocation never run
 //! on the audio thread.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::Duration;
@@ -41,6 +41,12 @@ impl PluginStatus {
 
 const INPUT_QUEUE_CHUNKS: usize = 4;
 const OUTPUT_QUEUE_CHUNKS: usize = 4;
+
+/// Worker-published F0 capability flag for the currently loaded RVC model.
+/// Updated strictly on the worker thread; read off the audio thread by the UI.
+pub(crate) const MODEL_PITCH_UNKNOWN: u8 = 0;
+pub(crate) const MODEL_PITCH_ENABLED: u8 = 1;
+pub(crate) const MODEL_PITCH_DISABLED: u8 = 2;
 
 #[derive(Clone, Copy, Default)]
 struct QueuedSample {
@@ -255,6 +261,7 @@ impl PluginRuntime {
         dirty: Arc<AtomicBool>,
         status: Arc<Mutex<PluginStatus>>,
         reload_waker: &Arc<ReloadWaker>,
+        model_has_pitch: Arc<AtomicU8>,
         sample_rate: u32,
         max_block: usize,
         mode: ProcessMode,
@@ -267,6 +274,7 @@ impl PluginRuntime {
             dirty,
             status,
             reload_waker,
+            model_has_pitch,
             sample_rate,
             max_block,
             mode,
@@ -284,6 +292,7 @@ impl PluginRuntime {
         dirty: Arc<AtomicBool>,
         status: Arc<Mutex<PluginStatus>>,
         reload_waker: &Arc<ReloadWaker>,
+        model_has_pitch: Arc<AtomicU8>,
         sample_rate: u32,
         max_block: usize,
         mode: ProcessMode,
@@ -355,6 +364,7 @@ impl PluginRuntime {
             loading: Arc::clone(&loading),
             dirty,
             status,
+            model_has_pitch,
             sample_rate,
             crossfade_ms,
             sola_search_ms,
@@ -626,6 +636,7 @@ struct WorkerCtx {
     loading: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
     status: Arc<Mutex<PluginStatus>>,
+    model_has_pitch: Arc<AtomicU8>,
     sample_rate: u32,
     crossfade_ms: u32,
     sola_search_ms: u32,
@@ -949,6 +960,10 @@ impl WorkerCtx {
             // authorization. Explicitly clearing the model set does revoke it.
             *self.state.applied_settings.lock().unwrap() = loaded.then(|| settings.clone());
         }
+        if !loaded && !settings.has_models() {
+            self.model_has_pitch
+                .store(MODEL_PITCH_UNKNOWN, Ordering::Release);
+        }
         self.state.has_converter.store(loaded, Ordering::Release);
     }
 
@@ -1042,15 +1057,29 @@ impl WorkerCtx {
         let kind = settings.smoothing_kind();
         if !settings.has_models() {
             nice_plug::nice_warn!("vc-vst3: no models configured; running silent");
+            self.model_has_pitch
+                .store(MODEL_PITCH_UNKNOWN, Ordering::Release);
             self.set_status("no models configured");
             return Ok((None, kind));
         }
         self.set_status("loading…");
         let provider = settings.provider();
         match self.load_pipeline(settings, provider, chunk_samples) {
-            Ok(pipeline) => Ok((Some(pipeline), kind)),
+            Ok(pipeline) => {
+                self.model_has_pitch.store(
+                    if pipeline.has_pitch() {
+                        MODEL_PITCH_ENABLED
+                    } else {
+                        MODEL_PITCH_DISABLED
+                    },
+                    Ordering::Release,
+                );
+                Ok((Some(pipeline), kind))
+            }
             Err(err) => {
                 nice_plug::nice_error!("vc-vst3: failed to load RVC pipeline: {err:#}");
+                self.model_has_pitch
+                    .store(MODEL_PITCH_UNKNOWN, Ordering::Release);
                 self.set_error(format!("load failed: {err}"), format!("{err:#}"));
                 Err(())
             }
@@ -1096,7 +1125,8 @@ impl WorkerCtx {
             model: &settings.model,
             embedder: &settings.embedder,
             embedder_output: settings.embedder_output.as_deref(),
-            f0_model: &settings.f0_model,
+            f0_model: (!settings.f0_model.as_os_str().is_empty())
+                .then_some(settings.f0_model.as_path()),
             provider,
             gpu_priority: settings.gpu_priority(),
             gpu_device_id: settings.gpu_device_id,
@@ -1249,6 +1279,7 @@ mod tests {
                 dirty.clone(),
                 status.clone(),
                 &waker,
+                Arc::new(AtomicU8::new(MODEL_PITCH_UNKNOWN)),
                 RATE,
                 HOP * 2,
                 mode,
@@ -1337,6 +1368,7 @@ mod tests {
             dirty.clone(),
             status.clone(),
             &waker,
+            Arc::new(AtomicU8::new(MODEL_PITCH_UNKNOWN)),
             rate,
             hop * 2,
             ProcessMode::Offline,
@@ -1417,6 +1449,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             status.clone(),
             &Arc::new(ReloadWaker::default()),
+            Arc::new(AtomicU8::new(MODEL_PITCH_UNKNOWN)),
             RATE,
             HOP,
             ProcessMode::Offline,
@@ -1557,6 +1590,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Mutex::new(PluginStatus::new("test running"))),
             &Arc::new(ReloadWaker::default()),
+            Arc::new(AtomicU8::new(MODEL_PITCH_UNKNOWN)),
             RATE,
             max_block,
             mode,

@@ -72,8 +72,9 @@ pub(super) struct RvcIoNames {
     pub(super) stream_layout: Option<Box<StreamFormat>>,
     pub(super) feats: String,
     pub(super) p_len: String,
-    pub(super) pitch: String,
-    pub(super) pitchf: String,
+    pub(super) pitch: Option<String>,
+    pub(super) pitchf: Option<String>,
+    pub(super) has_pitch: bool,
     pub(super) sid: String,
     pub(super) audio: String,
     /// Optional latent-noise input. Some RVC exporters (e.g. RVC WebUI) expose
@@ -186,14 +187,25 @@ impl RvcIoNames {
             stream_layout: None,
             feats: "feats".to_string(),
             p_len: "p_len".to_string(),
-            pitch: "pitch".to_string(),
-            pitchf: "pitchf".to_string(),
+            pitch: Some("pitch".to_string()),
+            pitchf: Some("pitchf".to_string()),
+            has_pitch: true,
             sid: "sid".to_string(),
             audio: "audio".to_string(),
             rnd: None,
             nsf_noise: None,
             phase_in: None,
             phase_out: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn canonical_no_f0() -> Self {
+        Self {
+            pitch: None,
+            pitchf: None,
+            has_pitch: false,
+            ..Self::canonical()
         }
     }
 }
@@ -245,15 +257,25 @@ impl ModelIo {
     /// Resolve every RVC generator I/O name to the alias this model exports,
     /// erroring with the model's actual names when a role cannot be matched.
     pub(super) fn resolve_rvc_io_names(&self) -> Result<RvcIoNames> {
-        Ok(RvcIoNames {
+        let pitch = self.find_input_alias(RVC_PITCH_ALIASES);
+        let pitchf = self.find_input_alias(RVC_PITCHF_ALIASES);
+        if pitch.is_some() != pitchf.is_some() {
+            bail!(
+                "RVC model input tensor mismatch: pitch input is {pitch:?}, but pitchf input is {pitchf:?}. \
+                 Pitch inputs must either both exist (F0-enabled) or neither exist (F0-disabled)."
+            );
+        }
+        let has_pitch = pitch.is_some();
+        let io_names = RvcIoNames {
             stream_layout: self
                 .stream_format()?
                 .filter(|s| s.version == 2)
                 .map(Box::new),
             feats: self.resolve_input_alias("feats", RVC_FEATS_ALIASES)?,
             p_len: self.resolve_input_alias("p_len", RVC_P_LEN_ALIASES)?,
-            pitch: self.resolve_input_alias("pitch", RVC_PITCH_ALIASES)?,
-            pitchf: self.resolve_input_alias("pitchf", RVC_PITCHF_ALIASES)?,
+            pitch,
+            pitchf,
+            has_pitch,
             sid: self.resolve_input_alias("sid", RVC_SID_ALIASES)?,
             audio: self.resolve_rvc_output()?,
             rnd: self.resolve_rvc_rnd()?,
@@ -262,7 +284,9 @@ impl ModelIo {
             nsf_noise: self.find_input_alias(RVC_NSF_NOISE_ALIASES),
             phase_in: self.find_input_alias(RVC_PHASE_IN_ALIASES),
             phase_out: self.resolve_rvc_phase_out()?,
-        })
+        };
+        self.validate_rvc_metadata(&io_names)?;
+        Ok(io_names)
     }
 
     fn resolve_rvc_phase_out(&self) -> Result<Option<String>> {
@@ -452,18 +476,33 @@ impl ModelIo {
         })
     }
 
-    pub(super) fn validate_rvc_metadata(&self) -> Result<()> {
+    /// Inspect the `metadata` property JSON to see whether the exporter
+    /// explicitly recorded the model's F0 guidance flag:
+    /// - `Some(true)` for `"f0": 1` or `"f0": true`
+    /// - `Some(false)` for `"f0": 0` or `"f0": false`
+    /// - `None` when absent or unspecified.
+    pub(super) fn claimed_f0(&self) -> Option<bool> {
+        let metadata = self.metadata_value("metadata")?;
+        let compact: String = metadata.chars().filter(|c| !c.is_whitespace()).collect();
+        // Match exact token delimiters after `"f0":` so e.g. `"f0":10` does not match `"f0":1`.
+        if has_json_field_value(&compact, r#""f0":"#, &["1", "true"]) {
+            Some(true)
+        } else if has_json_field_value(&compact, r#""f0":"#, &["0", "false"]) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn validate_rvc_metadata(&self, io_names: &RvcIoNames) -> Result<()> {
         if let Some(metadata) = self.metadata_value("metadata") {
-            // Exporters format the `f0` flag differently: vcclient emits the
-            // spaced integer `"f0": 1` (Python `json.dumps`), while compact
-            // exporters (RVC_CONVERTER / rvc-onnx-web) emit `"f0":true`. Strip
-            // whitespace and accept either truthy form so all of them load;
-            // f0=0 / f0=false (non-pitch models) still fail this guard. The
-            // leading quote in the needle keeps `"dynamicShapes":true` etc. from
-            // matching.
-            let compact: String = metadata.chars().filter(|c| !c.is_whitespace()).collect();
-            if !compact.contains(r#""f0":1"#) && !compact.contains(r#""f0":true"#) {
-                bail!("RVC model metadata does not indicate f0=1 or f0=true: {metadata}");
+            if let Some(claimed) = self.claimed_f0() {
+                if claimed != io_names.has_pitch {
+                    bail!(
+                        "RVC model metadata claims f0={claimed}, but graph pitch inputs are {}: {metadata}",
+                        if io_names.has_pitch { "present" } else { "absent" }
+                    );
+                }
             }
             info!("RVC metadata: {metadata}");
         }
@@ -548,6 +587,23 @@ impl ModelIo {
         let actual: Vec<String> = self.outputs.iter().map(|t| t.describe()).collect();
         bail!("no embedder output matches {expected_channels} channels; outputs are {actual:?}");
     }
+}
+
+fn has_json_field_value(compact: &str, key_prefix: &str, values: &[&str]) -> bool {
+    let mut search_from = 0;
+    while let Some(offset) = compact[search_from..].find(key_prefix) {
+        let value_start = search_from + offset + key_prefix.len();
+        let rest = &compact[value_start..];
+        for candidate in values {
+            if let Some(after) = rest.strip_prefix(candidate) {
+                if after.starts_with(',') || after.starts_with('}') || after.is_empty() {
+                    return true;
+                }
+            }
+        }
+        search_from = value_start;
+    }
+    false
 }
 
 fn validate_embedder_output_selection(
@@ -956,7 +1012,9 @@ mod tests {
             r#"{"f0": true}"#,
         ] {
             assert!(
-                io_with_metadata(json).validate_rvc_metadata().is_ok(),
+                io_with_metadata(json)
+                    .validate_rvc_metadata(&RvcIoNames::canonical())
+                    .is_ok(),
                 "should accept {json}"
             );
         }
@@ -966,14 +1024,16 @@ mod tests {
     fn rejects_non_pitch_f0_metadata() {
         for json in [r#"{"f0":0}"#, r#"{"f0": 0}"#, r#"{"f0":false}"#] {
             assert!(
-                io_with_metadata(json).validate_rvc_metadata().is_err(),
+                io_with_metadata(json)
+                    .validate_rvc_metadata(&RvcIoNames::canonical())
+                    .is_err(),
                 "should reject {json}"
             );
         }
         // Absent metadata is permitted (the guard only runs when present).
         assert!(
             rvc_io(&["feats", "p_len", "pitch", "pitchf", "sid"], &["audio"])
-                .validate_rvc_metadata()
+                .validate_rvc_metadata(&RvcIoNames::canonical())
                 .is_ok()
         );
     }
@@ -1003,7 +1063,7 @@ mod tests {
         let names = io.resolve_rvc_io_names().unwrap();
         assert_eq!(names.feats, "feats");
         assert_eq!(names.p_len, "p_len");
-        assert_eq!(names.pitchf, "pitchf");
+        assert_eq!(names.pitchf.as_deref(), Some("pitchf"));
         assert_eq!(names.audio, "audio");
         assert_eq!(io.feat_channels(&names.feats).unwrap(), 768);
     }
@@ -1019,8 +1079,8 @@ mod tests {
         let names = io.resolve_rvc_io_names().unwrap();
         assert_eq!(names.feats, "phone");
         assert_eq!(names.p_len, "phone_lengths");
-        assert_eq!(names.pitch, "pitch");
-        assert_eq!(names.pitchf, "nsff0");
+        assert_eq!(names.pitch.as_deref(), Some("pitch"));
+        assert_eq!(names.pitchf.as_deref(), Some("nsff0"));
         assert_eq!(names.sid, "sid");
         assert_eq!(io.feat_channels(&names.feats).unwrap(), 768);
     }
@@ -1106,7 +1166,7 @@ mod tests {
         ];
 
         let names = io.resolve_rvc_io_names().unwrap();
-        assert_eq!(names.pitchf, "nsff0");
+        assert_eq!(names.pitchf.as_deref(), Some("nsff0"));
         assert_eq!(names.nsf_noise.as_deref(), Some("nsf_noise"));
         assert_eq!(names.phase_in.as_deref(), Some("phase_in"));
         assert_eq!(names.phase_out.as_deref(), Some("streaming_nsf_phase"));

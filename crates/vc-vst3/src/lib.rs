@@ -6,7 +6,7 @@
 //! realtime bridge.
 
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nice_plug::prelude::*;
@@ -80,6 +80,8 @@ pub struct VcRvcPlugin {
     /// never persisted or inferred merely from a restored project's model paths.
     applied_settings: Option<PluginConfig>,
     config_seed_checked: bool,
+    /// worker → GUI: inspected F0 capability of the loaded model (`MODEL_PITCH_*`).
+    model_has_pitch: Arc<AtomicU8>,
     /// Plugin and editor share ownership, but picker threads never own this
     /// tracker: its final host-side drop joins them before DLL unload.
     model_pickers: Arc<editor::pickers::ModelPickers>,
@@ -97,6 +99,7 @@ impl Default for VcRvcPlugin {
             reload_waker: Arc::new(ReloadWaker::default()),
             applied_settings: None,
             config_seed_checked: false,
+            model_has_pitch: Arc::new(AtomicU8::new(runtime::MODEL_PITCH_UNKNOWN)),
             model_pickers: Arc::new(editor::pickers::ModelPickers::default()),
         }
     }
@@ -160,6 +163,7 @@ impl Plugin for VcRvcPlugin {
             self.dirty.clone(),
             self.status.clone(),
             self.reload_waker.clone(),
+            self.model_has_pitch.clone(),
             self.model_pickers.clone(),
             async_executor,
         )
@@ -202,6 +206,7 @@ impl Plugin for VcRvcPlugin {
             self.dirty.clone(),
             self.status.clone(),
             &self.reload_waker,
+            self.model_has_pitch.clone(),
             sample_rate,
             max_block,
             buffer_config.process_mode,
