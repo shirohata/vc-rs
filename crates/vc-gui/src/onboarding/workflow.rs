@@ -166,16 +166,15 @@ impl VcGui {
     }
 
     fn support_ready(&self) -> bool {
+        let requires_f0 = self.onboarding.requires_f0(&self.settings);
         self.onboarding
             .support_check
             .as_ref()
             .is_some_and(|(key, result)| {
-                key == &support_signature(&self.settings)
-                    && result
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_some_and(|results| results.iter().all(Result::is_ok))
+                key == &support_signature(&self.settings, requires_f0)
+                    && result.lock().unwrap().as_ref().is_some_and(|results| {
+                        results[0].is_ok() && (!requires_f0 || results[1].is_ok())
+                    })
             })
     }
 
@@ -459,8 +458,13 @@ impl VcGui {
                 });
                 let ready = if voice_exists(&self.settings) {
                     match self.onboarding.check_model(&self.settings.model) {
-                        Some(Ok(())) => {
+                        Some(Ok(has_pitch)) => {
                             ui.label(lang.text(text::CHECKED));
+                            if !has_pitch {
+                                ui.small(
+                                    lang.text("F0 disabled: RMVPE is not required for this model."),
+                                );
+                            }
                             true
                         }
                         Some(Err(error)) => {
@@ -482,6 +486,15 @@ impl VcGui {
             Step::Prepare => {
                 ui.heading(lang.text("Prepare voice conversion"));
                 ui.label(lang.text(text::PREPARE_HELP));
+                let requires_f0 = if voice_exists(&self.settings) {
+                    if let Some(Ok(has_pitch)) = self.onboarding.check_model(&self.settings.model) {
+                        has_pitch
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
                 let support_result = self.onboarding.check_support(&self.settings);
                 let checked = self
                     .onboarding
@@ -489,10 +502,14 @@ impl VcGui {
                     .as_ref()
                     .and_then(|(_, result)| result.lock().unwrap().clone());
                 for (i, name) in ["Embedder", "F0 model"].iter().enumerate() {
-                    let state = match checked.as_ref().map(|results| &results[i]) {
-                        Some(Ok(())) => "Ready",
-                        Some(Err(_)) => "Download required",
-                        None => text::CHECKING,
+                    let state = if i == 1 && !requires_f0 {
+                        "Not required"
+                    } else {
+                        match checked.as_ref().map(|results| &results[i]) {
+                            Some(Ok(())) => "Ready",
+                            Some(Err(_)) => "Download required",
+                            None => text::CHECKING,
+                        }
                     };
                     ui.label(format!("{}: {}", lang.text(name), lang.text(state)));
                 }
@@ -502,7 +519,7 @@ impl VcGui {
                         self.support_download(ui);
                     }
                 } else if let Some(Err(error)) = support_result {
-                    if support_exists(&self.settings) {
+                    if support_exists(&self.settings, requires_f0) {
                         ui.colored_label(egui::Color32::LIGHT_RED, error);
                     }
                     self.support_download(ui);

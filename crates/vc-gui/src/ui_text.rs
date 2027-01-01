@@ -361,6 +361,15 @@ pub const TRANSLATIONS: &[(&str, &str)] = &[
     ("Parsing checkpoint…", "チェックポイントを解析中…"),
     ("Building ONNX graph…", "ONNXグラフを構築中…"),
     ("Writing model…", "モデルを書き込み中…"),
+    ("Not required", "不要"),
+    (
+        "F0 disabled: RMVPE is not required for this model.",
+        "F0無効: このモデルではRMVPEは不要です。",
+    ),
+    (
+        "Pitch shift is unavailable for non-F0 models (saved setting preserved).",
+        "F0非対応モデルでは声の高さ調整は無効です（保存された設定は保持されます）。",
+    ),
 ];
 
 #[cfg(test)]

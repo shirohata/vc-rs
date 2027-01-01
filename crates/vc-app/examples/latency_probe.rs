@@ -62,7 +62,7 @@ fn main() -> Result<()> {
         model: Path::new(&args[0]),
         embedder: Path::new(&args[1]),
         embedder_output: None,
-        f0_model: Path::new(&args[2]),
+        f0_model: Some(Path::new(&args[2])),
         provider,
         gpu_priority: GpuPriority::High,
         gpu_device_id: 0,

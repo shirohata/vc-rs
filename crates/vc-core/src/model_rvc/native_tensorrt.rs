@@ -85,6 +85,7 @@ mod ffi {
             phase_out_len: usize,
             feats: *const f32,
             feats_len: usize,
+            feature_len: usize,
             pitch: *const i64,
             pitch_len: usize,
             pitchf: *const f32,
@@ -151,8 +152,8 @@ pub(crate) struct NativeGtcrnEngine {
 struct NativeRvcInputNames {
     feats: CString,
     p_len: CString,
-    pitch: CString,
-    pitchf: CString,
+    pitch: Option<CString>,
+    pitchf: Option<CString>,
     sid: CString,
 }
 
@@ -449,12 +450,34 @@ impl NativeRvcEngine {
         channels: usize,
         names: &RvcIoNames,
     ) -> Result<Self> {
-        let pitch_shape = profile.fixed_input_dims(&names.pitch)?;
-        let frames = pitch_shape
+        let feats_shape = profile.fixed_input_dims(&names.feats)?;
+        let frames = feats_shape
             .get(1)
             .copied()
             .and_then(NonZeroUsize::new)
-            .ok_or_else(|| anyhow!("RVC pitch profile must be [1, frames] with frames > 0"))?;
+            .ok_or_else(|| {
+                anyhow!("RVC feats profile must be [1, frames, channels] with frames > 0")
+            })?;
+        if let (Some(pitch_name), Some(pitchf_name)) =
+            (names.pitch.as_deref(), names.pitchf.as_deref())
+        {
+            let pitch_shape = profile.fixed_input_dims(pitch_name)?;
+            if pitch_shape.get(1).copied() != Some(frames.get()) {
+                bail!(
+                    "RVC pitch profile '{pitch_name}' frame count {:?} does not match feats frames {}",
+                    pitch_shape.get(1),
+                    frames.get()
+                );
+            }
+            let pitchf_shape = profile.fixed_input_dims(pitchf_name)?;
+            if pitchf_shape.get(1).copied() != Some(frames.get()) {
+                bail!(
+                    "RVC pitchf profile '{pitchf_name}' frame count {:?} does not match feats frames {}",
+                    pitchf_shape.get(1),
+                    frames.get()
+                );
+            }
+        }
         let channels =
             NonZeroUsize::new(channels).ok_or_else(|| anyhow!("RVC channels is zero"))?;
         // The scalar inputs (p_len/sid, and a streaming export's static phase_in
@@ -489,17 +512,25 @@ impl NativeRvcEngine {
             profile.gpu_device_id,
         )?;
         let output_len = engine_output_len(handle)?;
+        let pitch_desc = if names.has_pitch {
+            format!(
+                "pitch={},pitchf={}",
+                names.pitch.as_deref().unwrap_or("none"),
+                names.pitchf.as_deref().unwrap_or("none")
+            )
+        } else {
+            "disabled".to_string()
+        };
         info!(
-            "loaded native TensorRT RVC engine model={} engine={} frames={} channels={} inputs=[{},{},{},{},{}] output={} output_len={}",
+            "loaded native TensorRT RVC engine model={} engine={} frames={} channels={} inputs=[{},{},{}] pitch={} output={} output_len={}",
             model_path.display(),
             path.display(),
             frames.get(),
             channels.get(),
             names.feats,
             names.p_len,
-            names.pitch,
-            names.pitchf,
             names.sid,
+            pitch_desc,
             names.audio,
             output_len.get()
         );
@@ -527,8 +558,8 @@ impl NativeRvcEngine {
     pub(super) fn infer(
         &mut self,
         feats: &[f32],
-        pitch: &[i64],
-        pitchf: &[f32],
+        pitch: Option<&[i64]>,
+        pitchf: Option<&[f32]>,
         speaker_id: i64,
         // Caller-supplied latent noise for `rnd`-input models (produced by the
         // rolling CPU state); `None` for models that sample their own noise.
@@ -548,13 +579,17 @@ impl NativeRvcEngine {
                 self.frames.get() * self.channels.get()
             );
         }
-        if pitch.len() != self.frames.get() || pitchf.len() != self.frames.get() {
-            bail!(
-                "native TensorRT RVC pitch length mismatch: pitch={} pitchf={} expected={}",
-                pitch.len(),
-                pitchf.len(),
-                self.frames.get()
-            );
+        if let (Some(pitch), Some(pitchf)) = (pitch, pitchf) {
+            if pitch.len() != self.frames.get() || pitchf.len() != self.frames.get() {
+                bail!(
+                    "native TensorRT RVC pitch length mismatch: pitch={} pitchf={} expected={}",
+                    pitch.len(),
+                    pitchf.len(),
+                    self.frames.get()
+                );
+            }
+        } else if pitch.is_some() != pitchf.is_some() {
+            bail!("native TensorRT RVC received a partial pitch/pitchf pair");
         }
         infer_rvc(
             self, feats, pitch, pitchf, speaker_id, rnd, nsf_noise, phase_in, phase_out,
@@ -1220,8 +1255,16 @@ fn native_rvc_input_names(names: &RvcIoNames) -> Result<NativeRvcInputNames> {
     Ok(NativeRvcInputNames {
         feats: to_c(&names.feats, "feats")?,
         p_len: to_c(&names.p_len, "p_len")?,
-        pitch: to_c(&names.pitch, "pitch")?,
-        pitchf: to_c(&names.pitchf, "pitchf")?,
+        pitch: names
+            .pitch
+            .as_deref()
+            .map(|n| to_c(n, "pitch"))
+            .transpose()?,
+        pitchf: names
+            .pitchf
+            .as_deref()
+            .map(|n| to_c(n, "pitchf"))
+            .transpose()?,
         sid: to_c(&names.sid, "sid")?,
     })
 }
@@ -1293,8 +1336,8 @@ fn native_rvc_stream(
 fn infer_rvc(
     engine: &mut NativeRvcEngine,
     feats: &[f32],
-    pitch: &[i64],
-    pitchf: &[f32],
+    pitch: Option<&[i64]>,
+    pitchf: Option<&[f32]>,
     speaker_id: i64,
     rnd: Option<&[f32]>,
     nsf_noise: Option<&[f32]>,
@@ -1386,14 +1429,38 @@ fn infer_rvc(
         }
         None => (std::ptr::null(), std::ptr::null_mut(), 0usize),
     };
+    let (pitch_name_ptr, pitch_ptr, pitch_len, pitchf_name_ptr, pitchf_ptr, pitchf_len) = match (
+        engine.input_names.pitch.as_ref(),
+        engine.input_names.pitchf.as_ref(),
+        pitch,
+        pitchf,
+    ) {
+        (Some(pitch_name), Some(pitchf_name), Some(pitch_data), Some(pitchf_data)) => (
+            pitch_name.as_ptr(),
+            pitch_data.as_ptr(),
+            pitch_data.len(),
+            pitchf_name.as_ptr(),
+            pitchf_data.as_ptr(),
+            pitchf_data.len(),
+        ),
+        (None, None, None, None) => (
+            std::ptr::null(),
+            std::ptr::null(),
+            0usize,
+            std::ptr::null(),
+            std::ptr::null(),
+            0usize,
+        ),
+        _ => bail!("native TensorRT RVC pitch input/engine mismatch"),
+    };
     let mut message = MessageBuffer::new();
     let status = unsafe {
         ffi::vc_rs_trt_rvc_infer(
             engine.handle.as_ptr(),
             engine.input_names.feats.as_ptr(),
             engine.input_names.p_len.as_ptr(),
-            engine.input_names.pitch.as_ptr(),
-            engine.input_names.pitchf.as_ptr(),
+            pitch_name_ptr,
+            pitchf_name_ptr,
             engine.input_names.sid.as_ptr(),
             rnd_name_ptr,
             rnd_ptr,
@@ -1409,10 +1476,11 @@ fn infer_rvc(
             phase_out_len,
             feats.as_ptr(),
             feats.len(),
-            pitch.as_ptr(),
-            pitch.len(),
-            pitchf.as_ptr(),
-            pitchf.len(),
+            frames,
+            pitch_ptr,
+            pitch_len,
+            pitchf_ptr,
+            pitchf_len,
             speaker_id,
             output.as_mut_ptr(),
             output.len(),
@@ -1449,8 +1517,8 @@ fn discard_nonfinite_phase_trace(phase: &mut Vec<f32>) -> bool {
 fn infer_rvc(
     _engine: &mut NativeRvcEngine,
     _feats: &[f32],
-    _pitch: &[i64],
-    _pitchf: &[f32],
+    _pitch: Option<&[i64]>,
+    _pitchf: Option<&[f32]>,
     _speaker_id: i64,
     _rnd: Option<&[f32]>,
     _nsf_noise: Option<&[f32]>,
@@ -1647,8 +1715,8 @@ mod tests {
                         engine.handle.as_ptr(),
                         engine.input_names.feats.as_ptr(),
                         engine.input_names.p_len.as_ptr(),
-                        engine.input_names.pitch.as_ptr(),
-                        engine.input_names.pitchf.as_ptr(),
+                        engine.input_names.pitch.as_ref().unwrap().as_ptr(),
+                        engine.input_names.pitchf.as_ref().unwrap().as_ptr(),
                         engine.input_names.sid.as_ptr(),
                         engine.rnd.as_ref().unwrap().name.as_ptr(),
                         rnd.as_ptr(),
@@ -1664,6 +1732,7 @@ mod tests {
                         0,
                         phone.as_ptr(),
                         phone.len(),
+                        FRAMES,
                         pitch.as_ptr(),
                         pitch.len(),
                         pitchf.as_ptr(),
@@ -1705,8 +1774,8 @@ mod tests {
                 let audio = engine
                     .infer(
                         &phone,
-                        &pitch,
-                        &pitchf,
+                        Some(&pitch),
+                        Some(&pitchf),
                         0,
                         Some(&rnd),
                         Some(&noise),

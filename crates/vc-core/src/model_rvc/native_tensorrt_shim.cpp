@@ -707,6 +707,7 @@ extern "C" int vc_rs_trt_rvc_infer(
     std::size_t phase_out_len,
     float const* feats,
     std::size_t feats_len,
+    std::size_t feature_len,
     int64_t const* pitch,
     std::size_t pitch_len,
     float const* pitchf,
@@ -721,13 +722,28 @@ extern "C" int vc_rs_trt_rvc_infer(
     if (message_len > 0) {
         message[0] = '\0';
     }
-    if (native == nullptr || feats == nullptr || pitch == nullptr || pitchf == nullptr || output == nullptr) {
-        msg.append("null argument passed to TensorRT RVC infer\n");
+    if (native == nullptr || feats == nullptr || output == nullptr || feature_len == 0) {
+        msg.append("null or empty required argument passed to TensorRT RVC infer\n");
         return 2;
     }
-    if (feats_name == nullptr || p_len_name == nullptr || pitch_name == nullptr
-        || pitchf_name == nullptr || sid_name == nullptr) {
+    if (feats_name == nullptr || p_len_name == nullptr || sid_name == nullptr) {
         msg.append("null input-name passed to TensorRT RVC infer\n");
+        return 2;
+    }
+    bool const has_pitch_name = (pitch_name != nullptr) || (pitchf_name != nullptr);
+    bool const both_pitch_names = (pitch_name != nullptr) && (pitchf_name != nullptr);
+    bool const has_pitch_data = (pitch != nullptr) || (pitchf != nullptr) || (pitch_len != 0) || (pitchf_len != 0);
+    bool const both_pitch_data = (pitch != nullptr) && (pitchf != nullptr) && (pitch_len == feature_len) && (pitchf_len == feature_len);
+    if (has_pitch_name != both_pitch_names) {
+        msg.append("TensorRT RVC infer received a partial pitch input-name pair\n");
+        return 2;
+    }
+    if (has_pitch_data && !both_pitch_data) {
+        msg.append("TensorRT RVC infer received an inconsistent pitch/pitchf data pair\n");
+        return 2;
+    }
+    if (both_pitch_names != both_pitch_data) {
+        msg.append("TensorRT RVC infer pitch name/data mismatch\n");
         return 2;
     }
     begin_inference(*native);
@@ -750,18 +766,22 @@ extern "C" int vc_rs_trt_rvc_infer(
     // Bind by the model's resolved tensor names: exporters disagree (vcclient
     // feats/p_len/pitchf vs RVC WebUI / rvc-onnx-web phone/phone_lengths/nsff0),
     // so the caller passes whichever names this engine actually exposes.
-    int64_t p_len = static_cast<int64_t>(pitch_len);
+    // Always derive p_len from feature_len so non-F0 models (pitch_len == 0)
+    // still receive the real feature frame count.
+    int64_t p_len = static_cast<int64_t>(feature_len);
     if (!copy_to_device(*native, feats_name, feats, feats_len * sizeof(float), msg)) {
         return 1;
     }
     if (!copy_to_device(*native, p_len_name, &p_len, sizeof(int64_t), msg)) {
         return 1;
     }
-    if (!copy_to_device(*native, pitch_name, pitch, pitch_len * sizeof(int64_t), msg)) {
-        return 1;
-    }
-    if (!copy_to_device(*native, pitchf_name, pitchf, pitchf_len * sizeof(float), msg)) {
-        return 1;
+    if (both_pitch_names) {
+        if (!copy_to_device(*native, pitch_name, pitch, pitch_len * sizeof(int64_t), msg)) {
+            return 1;
+        }
+        if (!copy_to_device(*native, pitchf_name, pitchf, pitchf_len * sizeof(float), msg)) {
+            return 1;
+        }
     }
     if (!copy_to_device(*native, sid_name, &speaker_id, sizeof(int64_t), msg)) {
         return 1;

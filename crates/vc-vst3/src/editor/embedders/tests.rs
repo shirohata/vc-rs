@@ -62,6 +62,10 @@ fn fixture(root: &Path) -> Fixture {
             dirty: Arc::new(AtomicBool::new(false)),
             status: Arc::new(Mutex::new(PluginStatus::new("running"))),
             reload_waker: Arc::new(ReloadWaker::default()),
+            model_has_pitch: Arc::new(std::sync::atomic::AtomicU8::new(
+                crate::runtime::MODEL_PITCH_UNKNOWN,
+            )),
+            staged_model_check: None,
             gpu_devices: Arc::new(Mutex::new(GpuDeviceDiscovery::default())),
             gpu_discovery_thread: None,
             openvino_devices: vc_core::openvino::DeviceDiscovery::default(),
@@ -83,7 +87,7 @@ fn harness(fixture: Fixture, width: f32) -> Harness<'static, Fixture> {
         |ui, f: &mut Fixture| {
             f.editor.poll_embedders();
             egui::ScrollArea::vertical()
-                .show(ui, |ui| crate::editor::draw_setup(ui, &mut f.editor));
+                .show(ui, |ui| crate::editor::draw_setup(ui, &mut f.editor, None));
         },
         fixture,
     );

@@ -784,7 +784,7 @@ struct RvcCpuOutputBinding {
     output: Tensor<f32>,
     output_shape: Vec<usize>,
     feats_shape: Vec<usize>,
-    pitch_shape: Vec<usize>,
+    pitch_shape: Option<Vec<usize>>,
 }
 
 #[cfg(feature = "ort")]
@@ -792,7 +792,7 @@ impl RvcCpuOutputBinding {
     fn new(
         session: &Session,
         feats_shape: &[usize],
-        pitch_shape: &[usize],
+        pitch_shape: Option<&[usize]>,
         output_shape: &[usize],
         audio_name: &str,
     ) -> Result<Self> {
@@ -809,12 +809,12 @@ impl RvcCpuOutputBinding {
             output,
             output_shape: output_shape.to_vec(),
             feats_shape: feats_shape.to_vec(),
-            pitch_shape: pitch_shape.to_vec(),
+            pitch_shape: pitch_shape.map(<[usize]>::to_vec),
         })
     }
 
-    fn matches_input(&self, feats_shape: &[usize], pitch_shape: &[usize]) -> bool {
-        self.feats_shape == feats_shape && self.pitch_shape == pitch_shape
+    fn matches_input(&self, feats_shape: &[usize], pitch_shape: Option<&[usize]>) -> bool {
+        self.feats_shape == feats_shape && self.pitch_shape.as_deref() == pitch_shape
     }
 }
 
@@ -888,10 +888,14 @@ impl RvcModelSession {
             let mut required_inputs = vec![
                 io_names.feats.as_str(),
                 io_names.p_len.as_str(),
-                io_names.pitch.as_str(),
-                io_names.pitchf.as_str(),
                 io_names.sid.as_str(),
             ];
+            if let Some(pitch) = io_names.pitch.as_deref() {
+                required_inputs.push(pitch);
+            }
+            if let Some(pitchf) = io_names.pitchf.as_deref() {
+                required_inputs.push(pitchf);
+            }
             if let Some(rnd) = io_names.rnd.as_ref() {
                 required_inputs.push(rnd.name.as_str());
             }
@@ -901,7 +905,7 @@ impl RvcModelSession {
                 Some(channels) => channels,
                 None => io.feat_channels(&io_names.feats)?,
             };
-            io.validate_rvc_metadata()?;
+            io.validate_rvc_metadata(&io_names)?;
             let session = load_session(
                 path,
                 provider,
@@ -979,19 +983,28 @@ impl RvcModelSession {
                 self.io_names.feats.as_str(),
                 &feats_shape_usize,
             )?;
-            let pitch_shape = [1usize, feature_len];
-            validate_tensorrt_input_shape(
-                self.provider,
-                self.tensor_rt_profile.as_ref(),
-                self.io_names.pitch.as_str(),
-                &pitch_shape,
-            )?;
-            validate_tensorrt_input_shape(
-                self.provider,
-                self.tensor_rt_profile.as_ref(),
-                self.io_names.pitchf.as_str(),
-                &pitch_shape,
-            )?;
+            let pitch_shape = if self.io_names.has_pitch {
+                let shape = [1usize, feature_len];
+                if let Some(pitch_name) = self.io_names.pitch.as_deref() {
+                    validate_tensorrt_input_shape(
+                        self.provider,
+                        self.tensor_rt_profile.as_ref(),
+                        pitch_name,
+                        &shape,
+                    )?;
+                }
+                if let Some(pitchf_name) = self.io_names.pitchf.as_deref() {
+                    validate_tensorrt_input_shape(
+                        self.provider,
+                        self.tensor_rt_profile.as_ref(),
+                        pitchf_name,
+                        &shape,
+                    )?;
+                }
+                Some(shape)
+            } else {
+                None
+            };
             let feats_len = feature_len
                 .checked_mul(
                     usize::try_from(feature_channels).context("invalid RVC channel count")?,
@@ -999,8 +1012,12 @@ impl RvcModelSession {
                 .context("RVC warmup feats input length overflow")?;
             let feats = Tensor::from_array((feats_shape.clone(), vec![0.0f32; feats_len]))?;
             let p_len = Tensor::from_array(([1usize], vec![feature_len as i64]))?;
-            let pitch = Tensor::from_array((pitch_shape, vec![1i64; feature_len]))?;
-            let pitchf = Tensor::from_array((pitch_shape, vec![0.0f32; feature_len]))?;
+            let pitch = pitch_shape
+                .map(|shape| Tensor::from_array((shape, vec![1i64; feature_len])))
+                .transpose()?;
+            let pitchf = pitch_shape
+                .map(|shape| Tensor::from_array((shape, vec![0.0f32; feature_len])))
+                .transpose()?;
             let sid = Tensor::from_array(([1usize], vec![speaker_id]))?;
             // Latent noise (when this export takes it): warmup only learns the
             // output shape, so zeros suffice — the per-chunk path feeds real noise.
@@ -1052,45 +1069,102 @@ impl RvcModelSession {
                 .session
                 .as_mut()
                 .ok_or_else(|| anyhow!("RVC ORT session is not initialized"))?;
-            let outputs = match (rnd, stream) {
-                // Streaming export: feats/p_len/pitch/pitchf/sid + rnd + nsf_noise
-                // + phase_in (all present together).
-                (Some((rnd_name, rnd)), Some((nsf_name, nsf, phase_name, phase))) => {
-                    session.run(ort::inputs![
-                        names.feats.as_str() => feats,
-                        names.p_len.as_str() => p_len,
-                        names.pitch.as_str() => pitch,
-                        names.pitchf.as_str() => pitchf,
-                        names.sid.as_str() => sid,
-                        rnd_name => rnd,
-                        nsf_name => nsf,
-                        phase_name => phase,
-                    ])?
-                }
-                (Some((rnd_name, rnd)), None) => session.run(ort::inputs![
+            let outputs = match (
+                names.pitch.as_deref(),
+                names.pitchf.as_deref(),
+                pitch,
+                pitchf,
+                rnd,
+                stream,
+            ) {
+                // F0-enabled streaming export: feats/p_len/pitch/pitchf/sid + rnd + nsf_noise + phase_in.
+                (
+                    Some(pitch_name),
+                    Some(pitchf_name),
+                    Some(pitch),
+                    Some(pitchf),
+                    Some((rnd_name, rnd)),
+                    Some((nsf_name, nsf, phase_name, phase)),
+                ) => session.run(ort::inputs![
                     names.feats.as_str() => feats,
                     names.p_len.as_str() => p_len,
-                    names.pitch.as_str() => pitch,
-                    names.pitchf.as_str() => pitchf,
+                    pitch_name => pitch,
+                    pitchf_name => pitchf,
+                    names.sid.as_str() => sid,
+                    rnd_name => rnd,
+                    nsf_name => nsf,
+                    phase_name => phase,
+                ])?,
+                // F0-enabled conventional `rnd`-input export.
+                (
+                    Some(pitch_name),
+                    Some(pitchf_name),
+                    Some(pitch),
+                    Some(pitchf),
+                    Some((rnd_name, rnd)),
+                    None,
+                ) => session.run(ort::inputs![
+                    names.feats.as_str() => feats,
+                    names.p_len.as_str() => p_len,
+                    pitch_name => pitch,
+                    pitchf_name => pitchf,
                     names.sid.as_str() => sid,
                     rnd_name => rnd,
                 ])?,
-                (None, None) => session.run(ort::inputs![
+                // F0-enabled self-noise export.
+                (Some(pitch_name), Some(pitchf_name), Some(pitch), Some(pitchf), None, None) => {
+                    session.run(ort::inputs![
+                        names.feats.as_str() => feats,
+                        names.p_len.as_str() => p_len,
+                        pitch_name => pitch,
+                        pitchf_name => pitchf,
+                        names.sid.as_str() => sid,
+                    ])?
+                }
+                // F0-disabled streaming export.
+                (
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some((rnd_name, rnd)),
+                    Some((nsf_name, nsf, phase_name, phase)),
+                ) => session.run(ort::inputs![
                     names.feats.as_str() => feats,
                     names.p_len.as_str() => p_len,
-                    names.pitch.as_str() => pitch,
-                    names.pitchf.as_str() => pitchf,
+                    names.sid.as_str() => sid,
+                    rnd_name => rnd,
+                    nsf_name => nsf,
+                    phase_name => phase,
+                ])?,
+                // F0-disabled `rnd`-input export.
+                (None, None, None, None, Some((rnd_name, rnd)), None) => {
+                    session.run(ort::inputs![
+                        names.feats.as_str() => feats,
+                        names.p_len.as_str() => p_len,
+                        names.sid.as_str() => sid,
+                        rnd_name => rnd,
+                    ])?
+                }
+                // F0-disabled self-noise export.
+                (None, None, None, None, None, None) => session.run(ort::inputs![
+                    names.feats.as_str() => feats,
+                    names.p_len.as_str() => p_len,
                     names.sid.as_str() => sid,
                 ])?,
-                (None, Some(_)) => {
+                (_, _, _, _, None, Some(_)) => {
                     bail!("RVC streaming warmup requires the export's 'rnd' input")
                 }
+                _ => bail!("inconsistent RVC pitch inputs during warmup"),
             };
             debug!(
                 "rvc warmup session.run backend={} feats_shape={} pitch_shape={} elapsed_us={}",
                 self.provider.label(),
                 format_usize_shape(&feats_shape_usize),
-                format_usize_shape(&pitch_shape),
+                pitch_shape
+                    .as_ref()
+                    .map(|shape| format_usize_shape(shape))
+                    .unwrap_or_else(|| "disabled".to_string()),
                 run_start.elapsed().as_micros()
             );
             let value = outputs
@@ -1118,11 +1192,23 @@ impl RvcModelSession {
             .as_ref()
             .ok_or_else(|| anyhow!("RVC IoBinding requires a fixed-shape profile"))?;
         let feats_shape = profile.fixed_input_dims(&self.io_names.feats)?;
-        let pitch_shape = profile.fixed_input_dims(&self.io_names.pitch)?;
-        let frame_len = pitch_shape
-            .get(1)
-            .copied()
-            .ok_or_else(|| anyhow!("TensorRT RVC pitch profile must be rank-2"))?;
+        let pitch_shape = self
+            .io_names
+            .pitch
+            .as_deref()
+            .map(|name| profile.fixed_input_dims(name))
+            .transpose()?;
+        let frame_len = if let Some(pitch_shape) = pitch_shape {
+            pitch_shape
+                .get(1)
+                .copied()
+                .ok_or_else(|| anyhow!("TensorRT RVC pitch profile must be rank-2"))?
+        } else {
+            feats_shape
+                .get(1)
+                .copied()
+                .ok_or_else(|| anyhow!("TensorRT RVC feats profile must be rank-3"))?
+        };
         let output_shape = i64_shape_to_usize(output_shape, "rvc output")?;
         // Streaming exports add the NSF noise/phase I/O. Its output-sample length
         // comes from the profile's `nsf_noise` `[1, audio_len, 1]` entry (added
@@ -1178,16 +1264,18 @@ impl RvcModelSession {
                 RvcTensorRtBinding::CudaGraph(binding)
             }
         };
+        let pitch_desc = pitch_shape
+            .map(format_usize_shape)
+            .unwrap_or_else(|| "disabled".to_string());
         info!(
-            "GPU IoBinding enabled backend={} model_role={} mode={} cuda_graph={} device_io={} inputs=feats:{},pitch:{},pitchf:{},p_len:1,sid:1 output=audio output_shape={} host_input_memory=CUDA_PINNED/CPUInput host_output_memory=CUDA_PINNED/CPUOutput bound_input_memory={} bound_output_memory={}",
+            "GPU IoBinding enabled backend={} model_role={} mode={} cuda_graph={} device_io={} inputs=feats:{},pitch:{},p_len:1,sid:1 output=audio output_shape={} host_input_memory=CUDA_PINNED/CPUInput host_output_memory=CUDA_PINNED/CPUOutput bound_input_memory={} bound_output_memory={}",
             self.provider.label(),
             ModelRole::Rvc.label(),
             self.tensor_rt_run_mode.label(),
             self.tensor_rt_run_mode.cuda_graph(),
             self.tensor_rt_run_mode.device_io(),
             format_usize_shape(feats_shape),
-            format_usize_shape(pitch_shape),
-            format_usize_shape(pitch_shape),
+            pitch_desc,
             format_usize_shape(&output_shape),
             self.tensor_rt_run_mode.bound_input_memory(),
             self.tensor_rt_run_mode.bound_output_memory()
@@ -1200,7 +1288,7 @@ impl RvcModelSession {
     fn enable_cpu_output_binding(
         &mut self,
         feats_shape: &[usize],
-        pitch_shape: &[usize],
+        pitch_shape: Option<&[usize]>,
         output_shape: &[usize],
     ) -> Result<()> {
         if self.provider != Provider::Cpu {
@@ -1223,28 +1311,30 @@ impl RvcModelSession {
             output_shape,
             self.io_names.audio.as_str(),
         )?;
+        let pitch_desc = pitch_shape
+            .map(format_usize_shape)
+            .unwrap_or_else(|| "disabled".to_string());
         info!(
-            "CPU output IoBinding enabled model_role={} inputs=feats:{},pitch:{},pitchf:{} output=audio output_shape={}",
+            "CPU output IoBinding enabled model_role={} inputs=feats:{},pitch:{} output=audio output_shape={}",
             ModelRole::Rvc.label(),
             format_usize_shape(feats_shape),
-            format_usize_shape(pitch_shape),
-            format_usize_shape(pitch_shape),
+            pitch_desc,
             format_usize_shape(output_shape)
         );
         self.cpu_output_binding = Some(binding);
         Ok(())
     }
 
-    // Inputs mirror the ONNX RVC contract (feats/p_len/pitch/pitchf/sid) plus the
-    // reused output buffer; an ad-hoc struct would only obscure that contract.
+    // Inputs mirror the ONNX RVC contract (feats/p_len/sid plus optional pitch/pitchf)
+    // and the reused output buffer; an ad-hoc struct would only obscure that contract.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn infer(
         &mut self,
         feats: &[f32],
         feats_shape: &[i64],
         frame_len: usize,
-        pitch: &[i64],
-        pitchf: &[f32],
+        pitch: Option<&[i64]>,
+        pitchf: Option<&[f32]>,
         speaker_id: i64,
         // Latent noise for `rnd`-input models, produced backend-neutrally by the
         // rolling CPU state; `None` when the model samples its own noise. Each
@@ -1271,19 +1361,37 @@ impl RvcModelSession {
             self.io_names.feats.as_str(),
             &feats_shape_usize,
         )?;
-        let pitch_shape = [1usize, frame_len];
-        validate_tensorrt_input_shape(
-            self.provider,
-            self.tensor_rt_profile.as_ref(),
-            self.io_names.pitch.as_str(),
-            &pitch_shape,
-        )?;
-        validate_tensorrt_input_shape(
-            self.provider,
-            self.tensor_rt_profile.as_ref(),
-            self.io_names.pitchf.as_str(),
-            &pitch_shape,
-        )?;
+        if pitch.is_some() != self.io_names.has_pitch || pitchf.is_some() != self.io_names.has_pitch
+        {
+            bail!(
+                "RVC pitch input mismatch: model has_pitch={}, got pitch={} pitchf={}",
+                self.io_names.has_pitch,
+                pitch.is_some(),
+                pitchf.is_some()
+            );
+        }
+        let pitch_shape = if self.io_names.has_pitch {
+            let shape = [1usize, frame_len];
+            if let Some(pitch_name) = self.io_names.pitch.as_deref() {
+                validate_tensorrt_input_shape(
+                    self.provider,
+                    self.tensor_rt_profile.as_ref(),
+                    pitch_name,
+                    &shape,
+                )?;
+            }
+            if let Some(pitchf_name) = self.io_names.pitchf.as_deref() {
+                validate_tensorrt_input_shape(
+                    self.provider,
+                    self.tensor_rt_profile.as_ref(),
+                    pitchf_name,
+                    &shape,
+                )?;
+            }
+            Some(shape)
+        } else {
+            None
+        };
         if let Some(native) = self.native_rvc.as_mut() {
             // The native TensorRT FFI still returns an owned Vec; copy it into the
             // caller buffer so the reuse contract holds for the ORT paths below.
@@ -1313,10 +1421,12 @@ impl RvcModelSession {
             // enabled for streaming exports (see `enable_cpu_output_binding`), so
             // streaming always takes the session-run path below.
             if self.provider == Provider::Cpu
-                && self
-                    .cpu_output_binding
-                    .as_ref()
-                    .is_some_and(|binding| binding.matches_input(&feats_shape_usize, &pitch_shape))
+                && self.cpu_output_binding.as_ref().is_some_and(|binding| {
+                    binding.matches_input(
+                        &feats_shape_usize,
+                        pitch_shape.as_ref().map(|s| s.as_slice()),
+                    )
+                })
             {
                 return self.infer_with_cpu_output_binding(
                     feats,
@@ -1326,7 +1436,7 @@ impl RvcModelSession {
                     pitch,
                     pitchf,
                     speaker_id,
-                    &pitch_shape,
+                    pitch_shape.as_ref(),
                     rnd,
                     out,
                 );
@@ -1339,7 +1449,7 @@ impl RvcModelSession {
                 pitch,
                 pitchf,
                 speaker_id,
-                &pitch_shape,
+                pitch_shape.as_ref(),
                 rnd,
                 nsf_noise,
                 phase_in,
@@ -1367,10 +1477,10 @@ impl RvcModelSession {
         feats_shape: &[i64],
         feats_shape_usize: &[usize],
         frame_len: usize,
-        pitch: &[i64],
-        pitchf: &[f32],
+        pitch: Option<&[i64]>,
+        pitchf: Option<&[f32]>,
         speaker_id: i64,
-        pitch_shape: &[usize; 2],
+        pitch_shape: Option<&[usize; 2]>,
         rnd: Option<&[f32]>,
         nsf_noise: Option<&[f32]>,
         phase_in: Option<&[f32]>,
@@ -1382,8 +1492,16 @@ impl RvcModelSession {
         let phase_value = phase_in.unwrap_or(&[0.0]);
         let feats = TensorRef::from_array_view((feats_shape, feats))?;
         let p_len = TensorRef::from_array_view(([1usize], p_len_value.as_slice()))?;
-        let pitch = TensorRef::from_array_view((*pitch_shape, pitch))?;
-        let pitchf = TensorRef::from_array_view((*pitch_shape, pitchf))?;
+        let pitch = match (pitch_shape, pitch) {
+            (Some(shape), Some(data)) => Some(TensorRef::from_array_view((*shape, data))?),
+            (None, None) => None,
+            _ => bail!("inconsistent RVC pitch tensor/shape"),
+        };
+        let pitchf = match (pitch_shape, pitchf) {
+            (Some(shape), Some(data)) => Some(TensorRef::from_array_view((*shape, data))?),
+            (None, None) => None,
+            _ => bail!("inconsistent RVC pitchf tensor/shape"),
+        };
         let sid = TensorRef::from_array_view(([1usize], sid_value.as_slice()))?;
         let names = &self.io_names;
         let rnd = resolve_rnd_input(names, frame_len, rnd)?;
@@ -1427,45 +1545,108 @@ impl RvcModelSession {
         };
         let output_shape = {
             let run_start = Instant::now();
-            let outputs = match (rnd, nsf, phase) {
-                // Streaming export: feats/p_len/pitch/pitchf/sid + rnd + nsf_noise
-                // + phase_in (all present together).
-                (Some((rnd_name, rnd)), Some((nsf_name, nsf)), Some((phase_name, phase))) => {
-                    session.run(ort::inputs![
-                        names.feats.as_str() => feats,
-                        names.p_len.as_str() => p_len,
-                        names.pitch.as_str() => pitch,
-                        names.pitchf.as_str() => pitchf,
-                        names.sid.as_str() => sid,
-                        rnd_name => rnd,
-                        nsf_name => nsf,
-                        phase_name => phase,
-                    ])?
-                }
-                // Conventional `rnd`-input export.
-                (Some((rnd_name, rnd)), None, None) => session.run(ort::inputs![
+            let outputs = match (
+                names.pitch.as_deref(),
+                names.pitchf.as_deref(),
+                pitch,
+                pitchf,
+                rnd,
+                nsf,
+                phase,
+            ) {
+                // F0-enabled streaming export.
+                (
+                    Some(pitch_name),
+                    Some(pitchf_name),
+                    Some(pitch),
+                    Some(pitchf),
+                    Some((rnd_name, rnd)),
+                    Some((nsf_name, nsf)),
+                    Some((phase_name, phase)),
+                ) => session.run(ort::inputs![
                     names.feats.as_str() => feats,
                     names.p_len.as_str() => p_len,
-                    names.pitch.as_str() => pitch,
-                    names.pitchf.as_str() => pitchf,
+                    pitch_name => pitch,
+                    pitchf_name => pitchf,
+                    names.sid.as_str() => sid,
+                    rnd_name => rnd,
+                    nsf_name => nsf,
+                    phase_name => phase,
+                ])?,
+                // F0-enabled conventional `rnd`-input export.
+                (
+                    Some(pitch_name),
+                    Some(pitchf_name),
+                    Some(pitch),
+                    Some(pitchf),
+                    Some((rnd_name, rnd)),
+                    None,
+                    None,
+                ) => session.run(ort::inputs![
+                    names.feats.as_str() => feats,
+                    names.p_len.as_str() => p_len,
+                    pitch_name => pitch,
+                    pitchf_name => pitchf,
                     names.sid.as_str() => sid,
                     rnd_name => rnd,
                 ])?,
-                // Model samples its own noise.
-                (None, None, None) => session.run(ort::inputs![
+                // F0-enabled self-noise export.
+                (
+                    Some(pitch_name),
+                    Some(pitchf_name),
+                    Some(pitch),
+                    Some(pitchf),
+                    None,
+                    None,
+                    None,
+                ) => session.run(ort::inputs![
                     names.feats.as_str() => feats,
                     names.p_len.as_str() => p_len,
-                    names.pitch.as_str() => pitch,
-                    names.pitchf.as_str() => pitchf,
+                    pitch_name => pitch,
+                    pitchf_name => pitchf,
                     names.sid.as_str() => sid,
                 ])?,
-                _ => bail!("inconsistent RVC streaming inputs (rnd/nsf_noise/phase_in)"),
+                // F0-disabled streaming export.
+                (
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some((rnd_name, rnd)),
+                    Some((nsf_name, nsf)),
+                    Some((phase_name, phase)),
+                ) => session.run(ort::inputs![
+                    names.feats.as_str() => feats,
+                    names.p_len.as_str() => p_len,
+                    names.sid.as_str() => sid,
+                    rnd_name => rnd,
+                    nsf_name => nsf,
+                    phase_name => phase,
+                ])?,
+                // F0-disabled `rnd`-input export.
+                (None, None, None, None, Some((rnd_name, rnd)), None, None) => {
+                    session.run(ort::inputs![
+                        names.feats.as_str() => feats,
+                        names.p_len.as_str() => p_len,
+                        names.sid.as_str() => sid,
+                        rnd_name => rnd,
+                    ])?
+                }
+                // F0-disabled self-noise export.
+                (None, None, None, None, None, None, None) => session.run(ort::inputs![
+                    names.feats.as_str() => feats,
+                    names.p_len.as_str() => p_len,
+                    names.sid.as_str() => sid,
+                ])?,
+                _ => bail!("inconsistent RVC streaming/pitch inputs"),
             };
             debug!(
                 "rvc session.run backend={} feats_shape={} pitch_shape={} elapsed_us={}",
                 self.provider.label(),
                 format_usize_shape(feats_shape_usize),
-                format_usize_shape(pitch_shape),
+                pitch_shape
+                    .map(|s| format_usize_shape(s))
+                    .unwrap_or_else(|| "disabled".to_string()),
                 run_start.elapsed().as_micros()
             );
             // Streaming exports emit the per-sample `streaming_nsf_phase`; copy it
@@ -1495,7 +1676,11 @@ impl RvcModelSession {
             out.extend_from_slice(data);
             output_shape
         };
-        self.enable_cpu_output_binding(feats_shape_usize, pitch_shape, &output_shape)?;
+        self.enable_cpu_output_binding(
+            feats_shape_usize,
+            pitch_shape.map(|s| s.as_slice()),
+            &output_shape,
+        )?;
         Ok(())
     }
 
@@ -1509,10 +1694,10 @@ impl RvcModelSession {
         feats_shape: &[i64],
         feats_shape_usize: &[usize],
         frame_len: usize,
-        pitch: &[i64],
-        pitchf: &[f32],
+        pitch: Option<&[i64]>,
+        pitchf: Option<&[f32]>,
         speaker_id: i64,
-        pitch_shape: &[usize; 2],
+        pitch_shape: Option<&[usize; 2]>,
         rnd: Option<&[f32]>,
         out: &mut Vec<f32>,
     ) -> Result<()> {
@@ -1520,8 +1705,16 @@ impl RvcModelSession {
         let sid_value = [speaker_id];
         let feats = TensorRef::from_array_view((feats_shape, feats))?;
         let p_len = TensorRef::from_array_view(([1usize], p_len_value.as_slice()))?;
-        let pitch = TensorRef::from_array_view((*pitch_shape, pitch))?;
-        let pitchf = TensorRef::from_array_view((*pitch_shape, pitchf))?;
+        let pitch = match (pitch_shape, pitch) {
+            (Some(shape), Some(data)) => Some(TensorRef::from_array_view((*shape, data))?),
+            (None, None) => None,
+            _ => bail!("inconsistent RVC pitch tensor/shape"),
+        };
+        let pitchf = match (pitch_shape, pitchf) {
+            (Some(shape), Some(data)) => Some(TensorRef::from_array_view((*shape, data))?),
+            (None, None) => None,
+            _ => bail!("inconsistent RVC pitchf tensor/shape"),
+        };
         let sid = TensorRef::from_array_view(([1usize], sid_value.as_slice()))?;
         let provider = self.provider;
         let names = &self.io_names;
@@ -1551,14 +1744,18 @@ impl RvcModelSession {
                 .binding
                 .bind_input(names.p_len.as_str(), &p_len)
                 .context("failed to bind CPU RVC input 'p_len'")?;
-            binding
-                .binding
-                .bind_input(names.pitch.as_str(), &pitch)
-                .context("failed to bind CPU RVC input 'pitch'")?;
-            binding
-                .binding
-                .bind_input(names.pitchf.as_str(), &pitchf)
-                .context("failed to bind CPU RVC input 'pitchf'")?;
+            if let (Some(pitch_name), Some(pitch)) = (names.pitch.as_deref(), pitch.as_ref()) {
+                binding
+                    .binding
+                    .bind_input(pitch_name, pitch)
+                    .context("failed to bind CPU RVC input 'pitch'")?;
+            }
+            if let (Some(pitchf_name), Some(pitchf)) = (names.pitchf.as_deref(), pitchf.as_ref()) {
+                binding
+                    .binding
+                    .bind_input(pitchf_name, pitchf)
+                    .context("failed to bind CPU RVC input 'pitchf'")?;
+            }
             binding
                 .binding
                 .bind_input(names.sid.as_str(), &sid)
@@ -1582,7 +1779,9 @@ impl RvcModelSession {
             "rvc session.run_binding backend={} cpu_output_binding=true feats_shape={} pitch_shape={} output_shape={} elapsed_us={}",
             provider.label(),
             format_usize_shape(feats_shape_usize),
-            format_usize_shape(pitch_shape),
+            pitch_shape
+                .map(|s| format_usize_shape(s))
+                .unwrap_or_else(|| "disabled".to_string()),
             format_usize_shape(&binding.output_shape),
             run_start.elapsed().as_micros()
         );
@@ -1609,8 +1808,8 @@ impl RvcModelSession {
         &mut self,
         feats: &[f32],
         frame_len: usize,
-        pitch: &[i64],
-        pitchf: &[f32],
+        pitch: Option<&[i64]>,
+        pitchf: Option<&[f32]>,
         speaker_id: i64,
         rnd: Option<&[f32]>,
         // Streaming-export NSF source noise `[1, audio_len, 1]` and window-start
@@ -1637,21 +1836,33 @@ impl RvcModelSession {
         match binding {
             RvcTensorRtBinding::Pinned(binding) => {
                 copy_f32_tensor(&mut binding.feats, feats, "feats")?;
-                copy_i64_tensor(&mut binding.pitch, pitch, "pitch")?;
-                copy_f32_tensor(&mut binding.pitchf, pitchf, "pitchf")?;
                 binding.bind_fixed_scalars_if_changed(frame_len as i64, speaker_id)?;
                 binding
                     .binding
                     .bind_input(binding.names.feats.as_str(), &binding.feats)
                     .context("failed to bind TensorRT RVC input 'feats'")?;
-                binding
-                    .binding
-                    .bind_input(binding.names.pitch.as_str(), &binding.pitch)
-                    .context("failed to bind TensorRT RVC input 'pitch'")?;
-                binding
-                    .binding
-                    .bind_input(binding.names.pitchf.as_str(), &binding.pitchf)
-                    .context("failed to bind TensorRT RVC input 'pitchf'")?;
+                if let (Some(pitch_name), Some(pitch_tensor), Some(pitch_data)) = (
+                    binding.names.pitch.as_deref(),
+                    binding.pitch.as_mut(),
+                    pitch,
+                ) {
+                    copy_i64_tensor(pitch_tensor, pitch_data, "pitch")?;
+                    binding
+                        .binding
+                        .bind_input(pitch_name, pitch_tensor)
+                        .context("failed to bind TensorRT RVC input 'pitch'")?;
+                }
+                if let (Some(pitchf_name), Some(pitchf_tensor), Some(pitchf_data)) = (
+                    binding.names.pitchf.as_deref(),
+                    binding.pitchf.as_mut(),
+                    pitchf,
+                ) {
+                    copy_f32_tensor(pitchf_tensor, pitchf_data, "pitchf")?;
+                    binding
+                        .binding
+                        .bind_input(pitchf_name, pitchf_tensor)
+                        .context("failed to bind TensorRT RVC input 'pitchf'")?;
+                }
                 // Latent noise: stage the caller-supplied N(0,1) window into the
                 // pinned buffer and re-bind it (the pinned path copies inputs at
                 // bind time). The buffer exists iff the model takes `rnd`, which is
@@ -1719,7 +1930,11 @@ impl RvcModelSession {
                     "rvc session.run_binding backend={} cuda_graph=false device_io=false feats_shape={} pitch_shape={} output_shape={} elapsed_us={}",
                     self.provider.label(),
                     format_usize_shape(&binding.feats_shape),
-                    format_usize_shape(&binding.pitch_shape),
+                    binding
+                        .pitch_shape
+                        .as_deref()
+                        .map(format_usize_shape)
+                        .unwrap_or_else(|| "disabled".to_string()),
                     format_usize_shape(&binding.output_shape),
                     run_start.elapsed().as_micros()
                 );
@@ -1746,15 +1961,23 @@ impl RvcModelSession {
                 let _ = phase_out;
                 let h2d_start = Instant::now();
                 copy_f32_tensor(&mut binding.host_feats, feats, "feats")?;
-                copy_i64_tensor(&mut binding.host_pitch, pitch, "pitch")?;
-                copy_f32_tensor(&mut binding.host_pitchf, pitchf, "pitchf")?;
                 copy_f32_tensor_to_device(&binding.host_feats, &mut binding.device_feats, "feats")?;
-                copy_i64_tensor_to_device(&binding.host_pitch, &mut binding.device_pitch, "pitch")?;
-                copy_f32_tensor_to_device(
-                    &binding.host_pitchf,
-                    &mut binding.device_pitchf,
-                    "pitchf",
-                )?;
+                if let (Some(host_pitch), Some(device_pitch), Some(pitch_data)) = (
+                    binding.host_pitch.as_mut(),
+                    binding.device_pitch.as_mut(),
+                    pitch,
+                ) {
+                    copy_i64_tensor(host_pitch, pitch_data, "pitch")?;
+                    copy_i64_tensor_to_device(host_pitch, device_pitch, "pitch")?;
+                }
+                if let (Some(host_pitchf), Some(device_pitchf), Some(pitchf_data)) = (
+                    binding.host_pitchf.as_mut(),
+                    binding.device_pitchf.as_mut(),
+                    pitchf,
+                ) {
+                    copy_f32_tensor(host_pitchf, pitchf_data, "pitchf")?;
+                    copy_f32_tensor_to_device(host_pitchf, device_pitchf, "pitchf")?;
+                }
                 // Latent noise: stage the caller-supplied N(0,1) window into
                 // host_rnd, then copy into the already-bound device_rnd (its
                 // address stays stable for the captured graph; only its contents
@@ -1781,7 +2004,11 @@ impl RvcModelSession {
                     self.provider.label(),
                     self.tensor_rt_run_mode.cuda_graph(),
                     format_usize_shape(&binding.feats_shape),
-                    format_usize_shape(&binding.pitch_shape),
+                    binding
+                        .pitch_shape
+                        .as_deref()
+                        .map(format_usize_shape)
+                        .unwrap_or_else(|| "disabled".to_string()),
                     format_usize_shape(&binding.output_shape),
                     h2d_us,
                     run_us,

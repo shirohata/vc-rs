@@ -7,8 +7,8 @@
 //! keeps the expensive/fragile ONNX Runtime (re)initialisation under explicit
 //! user control instead of firing on every edit.
 
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use egui::{self, Vec2};
@@ -21,7 +21,10 @@ use vc_core::Provider;
 use crate::config::PLUGIN_MIN_EXTRA_CONVERT_MS;
 use crate::params::VcRvcParams;
 use crate::plugin_identity;
-use crate::runtime::{PluginStatus, ReloadWaker, MAX_CHUNK_MS, MIN_CHUNK_MS};
+use crate::runtime::{
+    PluginStatus, ReloadWaker, MAX_CHUNK_MS, MIN_CHUNK_MS, MODEL_PITCH_DISABLED,
+    MODEL_PITCH_ENABLED,
+};
 
 pub(crate) mod embedders;
 pub(crate) mod pickers;
@@ -31,6 +34,8 @@ const MS_STEP: u32 = 10;
 const MIN_EXTRA_CONVERT_MS: u32 = PLUGIN_MIN_EXTRA_CONVERT_MS;
 const MAX_EXTRA_CONVERT_MS: u32 = CONVERSION_TIMING_LIMITS.max_extra_convert_ms;
 const GPU_DEVICE_SELECTOR_AVAILABLE: bool = cfg!(any(feature = "cuda", feature = "tensorrt"));
+
+type StagedModelCheck = (PathBuf, Arc<Mutex<Option<Option<bool>>>>);
 
 /// Shared state handed to the egui update closure.
 pub struct EditorState {
@@ -48,6 +53,11 @@ pub struct EditorState {
     /// Wakes the worker the instant a reload is submitted, so Load / Reload
     /// applies even when the host is idle and not calling `process()`.
     pub reload_waker: Arc<ReloadWaker>,
+    /// Worker-published F0 capability flag for the currently loaded RVC model.
+    pub model_has_pitch: Arc<AtomicU8>,
+    /// Background inspection result for the currently staged RVC model path.
+    /// Avoids blocking file I/O on the UI thread or the audio callback.
+    staged_model_check: Option<StagedModelCheck>,
     /// Populated only after the editor opens. CUDA discovery must never run
     /// during plugin scan, project restore, or from the audio callback.
     gpu_devices: Arc<Mutex<GpuDeviceDiscovery>>,
@@ -72,6 +82,7 @@ pub fn create(
     dirty: Arc<AtomicBool>,
     status: Arc<Mutex<PluginStatus>>,
     reload_waker: Arc<ReloadWaker>,
+    model_has_pitch: Arc<AtomicU8>,
     model_pickers: Arc<pickers::ModelPickers>,
     async_executor: AsyncExecutor<crate::VcRvcPlugin>,
 ) -> Option<Box<dyn Editor>> {
@@ -86,6 +97,8 @@ pub fn create(
             dirty,
             status,
             reload_waker,
+            model_has_pitch,
+            staged_model_check: None,
             model_pickers,
             gpu_devices,
             gpu_discovery_thread,
@@ -150,15 +163,24 @@ fn draw_contents(ui: &mut egui::Ui, setter: &ParamSetter, state: &mut EditorStat
     }
     ui.separator();
 
+    let staged_model = state.params.settings.read().unwrap().model.clone();
+    let effective_has_pitch = effective_model_has_pitch(ui.ctx(), state, &staged_model);
+    let pitch_enabled = effective_has_pitch != Some(false);
+
     ui.heading("Live controls");
     ui.small("Changes apply immediately and can be automated in your DAW.");
     egui::Grid::new("params").num_columns(2).show(ui, |ui| {
         ui.label("Pitch");
-        ui.add(widgets::ParamSlider::for_param(
-            &state.params.pitch_shift,
-            setter,
-        ));
+        ui.add_enabled(
+            pitch_enabled,
+            widgets::ParamSlider::for_param(&state.params.pitch_shift, setter),
+        );
         ui.end_row();
+        if !pitch_enabled {
+            ui.label("");
+            ui.small("F0 disabled for this model (saved pitch preserved).");
+            ui.end_row();
+        }
         ui.label("Speaker");
         ui.add(widgets::ParamSlider::for_param(
             &state.params.speaker_id,
@@ -192,10 +214,10 @@ fn draw_contents(ui: &mut egui::Ui, setter: &ParamSetter, state: &mut EditorStat
     });
 
     ui.separator();
-    draw_setup(ui, state);
+    draw_setup(ui, state, effective_has_pitch);
 }
 
-fn draw_setup(ui: &mut egui::Ui, state: &mut EditorState) {
+fn draw_setup(ui: &mut egui::Ui, state: &mut EditorState, effective_has_pitch: Option<bool>) {
     ui.heading("Setup");
     ui.small("Models, backend, chunk, Extra convert, and gate timing apply on Load / Reload.");
     ui.horizontal_wrapped(|ui| {
@@ -226,20 +248,21 @@ fn draw_setup(ui: &mut egui::Ui, state: &mut EditorState) {
 
     // New instances expose setup; configured instances prioritize live controls.
     // The apply action stays outside the fold so pending edits remain actionable.
+    let requires_f0 = effective_has_pitch != Some(false);
     let needs_models = {
         let settings = state.params.settings.read().unwrap();
         settings.model.as_os_str().is_empty()
             || settings.embedder.as_os_str().is_empty()
-            || settings.f0_model.as_os_str().is_empty()
+            || (requires_f0 && settings.f0_model.as_os_str().is_empty())
     };
     egui::CollapsingHeader::new("Models and conversion settings")
         .default_open(needs_models)
         .show(ui, |ui| {
-            draw_staged_settings(ui, state);
+            draw_staged_settings(ui, state, requires_f0);
         });
 }
 
-fn draw_staged_settings(ui: &mut egui::Ui, state: &mut EditorState) {
+fn draw_staged_settings(ui: &mut egui::Ui, state: &mut EditorState, requires_f0: bool) {
     // Snapshot current settings for display, releasing the lock immediately.
     let (model, f0_model, provider, gpu_device_id) = {
         let s = state.params.settings.read().unwrap();
@@ -258,6 +281,9 @@ fn draw_staged_settings(ui: &mut egui::Ui, state: &mut EditorState) {
     state.draw_embedder(ui);
     if file_row(ui, "F0 (RMVPE)", &f0_model) {
         spawn_picker(state, ModelKind::F0);
+    }
+    if !requires_f0 {
+        ui.small("F0 disabled: RMVPE is not required for this model.");
     }
 
     ui.separator();
@@ -639,6 +665,55 @@ fn backend_status_summary(summary: &str) -> String {
         return format!("running (configured backend: {})", provider.display_name());
     }
     summary.to_owned()
+}
+
+fn effective_model_has_pitch(
+    ctx: &egui::Context,
+    state: &mut EditorState,
+    model_path: &Path,
+) -> Option<bool> {
+    if model_path.as_os_str().is_empty() {
+        state.staged_model_check = None;
+        return None;
+    }
+    let needs_spawn = state
+        .staged_model_check
+        .as_ref()
+        .is_none_or(|(checked, _)| checked.as_path() != model_path);
+    if needs_spawn {
+        let slot = Arc::new(Mutex::new(None));
+        let slot_bg = Arc::clone(&slot);
+        let path_bg = model_path.to_path_buf();
+        if state
+            .model_pickers
+            .spawn(move || {
+                let has_pitch = vc_core::model_rvc::inspect_rvc_model_info(&path_bg)
+                    .ok()
+                    .map(|info| info.has_pitch);
+                if let Ok(mut guard) = slot_bg.lock() {
+                    *guard = Some(has_pitch);
+                }
+            })
+            .is_ok()
+        {
+            state.staged_model_check = Some((model_path.to_path_buf(), slot));
+        } else {
+            state.staged_model_check =
+                Some((model_path.to_path_buf(), Arc::new(Mutex::new(Some(None)))));
+        }
+    }
+    if let Some((_, slot)) = &state.staged_model_check {
+        match slot.lock().ok().and_then(|guard| *guard) {
+            Some(Some(has_pitch)) => return Some(has_pitch),
+            Some(None) => {}
+            None => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+        }
+    }
+    match state.model_has_pitch.load(Ordering::Acquire) {
+        MODEL_PITCH_ENABLED => Some(true),
+        MODEL_PITCH_DISABLED => Some(false),
+        _ => None,
+    }
 }
 
 fn mark_dirty(state: &EditorState) {

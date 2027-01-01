@@ -724,15 +724,20 @@ impl VcGui {
 
     fn apply_or_start(&mut self) {
         // Setup checks are transient UI state, not a prerequisite for Start.
-        // The shared engine validates actual files/runtime and reports failures here.
+        // The shared engine validates actual files/runtime (including whether F0
+        // guidance / RMVPE is required for this model) and reports failures here.
+        let requires_f0 = self.onboarding.requires_f0(&self.settings);
         if !self.settings.passthrough
             && (!model_setup::available(&self.settings.model)
                 || is_pth_path(&self.settings.model)
                 || !model_setup::available(&self.settings.embedder)
-                || !model_setup::available(&self.settings.f0_model))
+                || (requires_f0 && !model_setup::available(&self.settings.f0_model)))
         {
-            self.ui_error =
-                Some("Choose a voice model and prepare the embedder / F0 model in Setup.".into());
+            self.ui_error = Some(if requires_f0 {
+                "Choose a voice model and prepare the embedder / F0 model in Setup.".into()
+            } else {
+                "Choose a voice model and prepare the embedder in Setup.".into()
+            });
             return;
         }
         self.controller.set_live_params(self.settings.live());

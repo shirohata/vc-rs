@@ -351,13 +351,21 @@ impl VcGui {
                 self.download_status(ui);
                 ui.heading(lang.text("Voice"));
                 self.select_voice(ui);
-                // Structural validation belongs to Setup, not normal rendering:
-                // scanning large models here competes with engine loading at Start.
+                // Read cached model inspection without spawning validation on the
+                // normal screen (Setup populates `model_check` off-thread).
+                let model_has_pitch = self
+                    .onboarding
+                    .inspected_has_pitch(&self.settings.model)
+                    .unwrap_or(true);
                 egui::CollapsingHeader::new(lang.text("Model"))
                     .id_salt("model-settings")
                     .show(ui, |ui| {
                         self.support_selector(ui, 0);
-                        self.support_selector(ui, 1);
+                        if model_has_pitch {
+                            self.support_selector(ui, 1);
+                        } else {
+                            ui.small(lang.text("F0 disabled: RMVPE is not required for this model."));
+                        }
                         if ui
                             .add(
                                 egui::Slider::new(&mut self.settings.speaker_id, 0..=255)
@@ -371,7 +379,8 @@ impl VcGui {
                         self.model_details_ui(ui, status);
                     });
                 ui.horizontal_wrapped(|ui| {
-                    ui.add_enabled_ui(!self.settings.passthrough, |ui| {
+                    let pitch_enabled = !self.settings.passthrough && model_has_pitch;
+                    ui.add_enabled_ui(pitch_enabled, |ui| {
                         if ui
                             .add(
                                 egui::Slider::new(&mut self.settings.pitch_shift, -24.0..=24.0)
@@ -386,6 +395,9 @@ impl VcGui {
                             self.changed();
                         }
                     });
+                    if !model_has_pitch {
+                        ui.small(lang.text("Pitch shift is unavailable for non-F0 models (saved setting preserved)."));
+                    }
                 });
                 ui.small(lang.text("Volume and pitch update live."));
                 ui.separator();
