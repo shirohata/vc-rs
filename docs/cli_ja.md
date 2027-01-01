@@ -3,7 +3,7 @@
 > 日本語 | [English](cli.md)
 
 `vc-rs.exe` は GUI + CLI パッケージに同梱される CLI です。通常の声の変換は
-[`vc-gui.exe`](../README.md) で完結しますが、CLI は **GUI にない以下の用途**に
+[`vc-gui.exe`](../README.ja.md) で完結しますが、CLI は **GUI にない以下の用途**に
 使えます。
 
 - **WAV ファイルの一括変換**（`wav`） — GUI はリアルタイム変換専用。
@@ -31,7 +31,7 @@ pwsh .\download-models.ps1
 `.\assets\content_vec_500.onnx` と `.\assets\rmvpe.onnx` がダウンロードされます。
 
 > 必要なもの（Windows App SDK ランタイム / NVIDIA ドライバ）とパッケージの
-> 選び方は [`README.md`](../README.md) を参照してください。
+> 選び方は [`README.ja.md`](../README.ja.md) を参照してください。
 
 ## コマンド一覧
 
@@ -48,6 +48,47 @@ pwsh .\download-models.ps1
 | `wav` | WAV ファイル→WAV ファイル変換（同一パイプラインで決定的にテスト可能） |
 | `windowsml-eps` | Windows ML catalog EP の一覧・インストール（windowsml 版のみ） |
 | `engine-cache` | GPU エンジンキャッシュの確認・消去 |
+| `embedders` | 固定Embedderパッケージの一覧・取り込み・取得・検証 |
+
+### Embedderパッケージ
+
+`embedders list` は[rvc-embedders-onnx v0.1.0](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.0)
+と[日本語HuBERT v0.1.1](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.1)
+の固定パッケージを表示します。`fetch`で選んだパッケージを取得するか、対応するローカルZIPを取り込めます。
+日本語HuBERTには`--version 0.1.1`を指定します。ほかの表示対象5パッケージとCLIの既定版は`0.1.0`です。
+
+一覧では **ContentVec** を1項目（`rvc-hubert-base`）にまとめています。保存済みの選択は元のパスを保持します。
+`fetch`、`import`、`verify`では引き続き旧IDの`rvc-fairseq-base`と`applio-contentvec`（いずれも`0.1.0`）を使えます。
+
+```powershell
+.\vc-rs.exe embedders list
+.\vc-rs.exe embedders fetch applio-spin --version 0.1.0
+.\vc-rs.exe embedders import applio-spin --version 0.1.0 --zip .\vc-embedders-0.1.0-applio-spin.zip
+.\vc-rs.exe embedders verify applio-spin --version 0.1.0
+.\vc-rs.exe embedders fetch applio-japanese-hubert-base --version 0.1.1
+.\vc-rs.exe embedders import applio-japanese-hubert-base --version 0.1.1 --zip .\vc-embedders-0.1.1-applio-japanese-hubert-base.zip
+.\vc-rs.exe embedders verify applio-japanese-hubert-base --version 0.1.1
+```
+
+表示された`model.onnx`のパスを`run`／`wav`の`--embedder`やGUI／VST3で指定します。
+保存先は通常`%LOCALAPPDATA%\vc-rs\models`、未設定なら`%APPDATA%`配下です。
+`--cache-dir`で保存先のルートを変更できます。ID・version・ONNXハッシュごとに分離し、
+ONNXと日英のREADME・LICENSE、日本語HuBERTでは`MODEL_CARD.md`も揃えて保存します。ZIPと全ファイルのサイズ・SHA-256を
+内蔵カタログと照合し、検証済みキャッシュは再利用します。取得失敗やキャンセルで
+既存ファイルを破壊せず、中断した転送は再試行時に最初から取得します。
+Ctrl+Cでキャンセルを要求できます。
+`embedders fetch`は固定されたRelease URLから取得します。
+起動時の自動取得・最新版の検索・既存選択の自動差し替えは行いません。
+
+音声モデルの学習時と同じ重み・特徴層・射影・波形前処理を選んでください。
+ContentVec、言語別HuBERT、SPIN、SPIN v2は別の特徴量で、次元の一致だけでは互換になりません。
+共通の **ContentVec**（`rvc-hubert-base`）はRVC v1向けの`unit9`（第9層＋学習済み射影、256次元）と、
+RVC v2・Applio v2向けの`unit12`（第12層、768次元）を出力します。
+旧Applio v1は第12層を射影した出力を持つカスタムONNXを使います。他のApplio用パッケージは`unit12`のみです。
+入力は16 kHzモノラルfloat32、約`[-1,1]`にスケーリングし、
+平均・分散の標準化を加えません。生成器／Vocoderの対応は別に確認が必要です。
+日本語HuBERTは、そのembedderで学習したApplio音声モデル向けです。入力音声が日本語という理由だけでは選ばないでください。
+出力は`unit12`のみ（第12層・768次元・最終射影なし）、ライセンスはApache-2.0です。
 
 ### 診断
 
@@ -125,7 +166,16 @@ GUI にはない機能です。バッチ処理や、設定変更の決定的な�
 - `--rms-mix-rate <0.0-1.0>`: 0.0 に近いほど入力音量の起伏を反映、1.0 に近いほど
   モデル出力の音量を保持（デフォルト: 0.0）。
 
-その他に `--smoother sola|psola`、`--sola-search-ms`、`--crossfade-ms`、
+`--smoother sola|psola|phase-vocoder` で接続方式を選べます。`run` / `wav` は
+`phase-vocoder` が既定です。GUIとVST3では詳細設定として設定ファイルから指定します。
+v0.5.4の選択UIで保存した値も含め、`smoother` が設定済みならその値に従い、
+未指定の場合だけ `phase-vocoder` を使います。GUIは終了後に
+`%APPDATA%/vc-rs/gui.toml` の `smoother` を編集し、再度起動してください。
+VST3の設定ファイルは新規インスタンスの初期値に使われ、保存済みプロジェクト・
+プリセットの値が優先されます。詳しくは
+[プラグインの設定方法](../crates/vc-vst3/README.md#optional-headless-config-seed)を参照してください。
+
+その他に `--sola-search-ms`、`--crossfade-ms`、
 `--rvc-output-tail-discard-ms`、`--gpu-priority normal|high`、
 `--gpu-device-id <ID>`（CUDA / ネイティブ TensorRT のみ）、WASAPI 排他関連
 （`--wasapi-exclusive*`、`--wasapi-buffer-ms`）など、GUI が固定している項目も
@@ -167,8 +217,15 @@ GTCRN は Windows ML 版では ORT CPU、TensorRT 版では native TensorRT で�
 windowsml 版で `--provider windowsml` を指定すると、Windows ML の catalog EP を
 優先し、使える EP がなければ DirectML、最後に CPU へ寄せます。特定の EP を
 強制したい場合は `windowsml-nvtrtx` / `windowsml-qnn` / `windowsml-openvino` /
-`windowsml-migraphx` / `windowsml-vitisai` を指定します（fallback せず、EP が
-未導入・未準備ならエラー）。
+`windowsml-migraphx` / `windowsml-vitisai` を指定します（別EPへ自動再試行せず、EPが
+未導入・未準備ならエラー）。非対応演算のORT CPU fallbackとは別の仕組みです。
+Autoの再試行はモデル読み込み時のもので、初回推論以降の失敗をすべて回復するわけではありません。
+
+OpenVINOは `windowsml-openvino-cpu` / `windowsml-openvino-gpu` /
+`windowsml-openvino-npu` でデバイス種類を指定できます。指定した種類がない場合はエラーになります。
+MIGraphXは実機未検証です。OpenVINOは一部Intel環境で検証済みで、GPU選択時も
+RMVPEはOpenVINO CPUで実行します。NPUは未検証です。
+対応範囲と選び方は[バックエンドガイド](backends_ja.md)を参照してください。
 
 catalog EP の状態確認とインストールは CLI から行えます。
 
@@ -187,15 +244,18 @@ tensorrt 版は GPU 実行を **同梱の TensorRT ランタイム** で行う�
 > 生成するため、起動に非常に長い時間がかかることがあります。2 回目以降は
 > エンジンキャッシュが再利用され、起動が短くなります。
 
+利用条件・初回構築は[バックエンドガイド](backends_ja.md)を参照してください。
 TensorRT の詳しい性能特性は
 [`tensorrt_performance_ja.md`](tensorrt_performance_ja.md) を参照してください。
 
 ## エンジンキャッシュの管理
 
 TensorRT（tensorrt 版）と Windows ML の TensorRT-RTX（`windowsml-nvtrtx`）が
-生成したエンジンは `%LOCALAPPDATA%\vc-rs\tensorrt-cache` に保存され、両バック
-エンドで共有されます（`VC_RS_TENSORRT_CACHE_DIR` で場所を変更可）。場所・サイズ
-の確認とキャッシュ消去は CLI から行えます。
+生成したエンジンは `%LOCALAPPDATA%\vc-rs\tensorrt-cache` を共通のルートとして保存されます
+（`VC_RS_TENSORRT_CACHE_DIR` で場所を変更可）。エンジン自体を相互利用するわけではありません。
+ネイティブTensorRTは `native-trt-<major.minor.patch.build>` サブディレクトリを使い、
+SDK更新時は非互換なキャッシュを再利用せず再構築します。旧SDKのキャッシュは残ります。
+TensorRT-RTXは別のキャッシュ構成を維持します。場所・サイズの確認と消去はCLIから行えます。
 
 ```powershell
 .\vc-rs.exe engine-cache info          # 場所・合計サイズ・モデル別の内訳を表示

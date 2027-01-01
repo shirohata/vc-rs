@@ -1,0 +1,545 @@
+[
+  {
+    "id": "rvc-fairseq-base",
+    "version": "0.1.0",
+    "label": "ContentVec",
+    "superseded_by": "rvc-hubert-base",
+    "license": "MIT",
+    "url": "https://github.com/shirohata/rvc-embedders-onnx/releases/download/v0.1.0/vc-embedders-0.1.0-rvc-fairseq-base.zip",
+    "archive": {
+      "name": "vc-embedders-0.1.0-rvc-fairseq-base.zip",
+      "size": 231023923,
+      "sha256": "242b9fdec3d4e350158a5493094a9bc4cdda09ce15d2da44f7caa377cdb79377"
+    },
+    "members": [
+      {
+        "name": "README.md",
+        "size": 1943,
+        "sha256": "71735e834fdc3c23da9b8ad90bab42c9ae7ed45c0cddc711d023f30c1a7b7353"
+      },
+      {
+        "name": "README.ja.md",
+        "size": 2278,
+        "sha256": "35b3b2555107c316cab678ecb4c8317c3c34e69286cd872423ea66d4fcf469d6"
+      },
+      {
+        "name": "LICENSE.txt",
+        "size": 1057,
+        "sha256": "feb87a2e0c305de3464cc44077da5393c52d8ca6362d37427157d04ec6f4510d"
+      },
+      {
+        "name": "model.onnx",
+        "size": 378531985,
+        "sha256": "a4ede7329124ecc4c6ee979f4c1b5a77edc5043f14f29c03ab7576de5d2a89a0"
+      }
+    ],
+    "source_revision": "d746688a32940f4bee410ed7c87ec9cf8ff04f74",
+    "source_weights": [
+      {
+        "name": "hubert_base.pt",
+        "sha256": "60d936ec5a566776fc392e69ad8b630d14eb588111233fe313436e200a7b187b"
+      }
+    ],
+    "profile": "rvc-fairseq",
+    "outputs": [
+      {
+        "name": "unit9",
+        "layer": 9,
+        "projection": true,
+        "channels": 256
+      },
+      {
+        "name": "unit12",
+        "layer": 12,
+        "projection": false,
+        "channels": 768
+      }
+    ],
+    "input": {
+      "sample_rate": 16000,
+      "dtype": "float32",
+      "shape": [
+        1,
+        "samples"
+      ],
+      "normalization": "none"
+    },
+    "source_repository": "auspicious3000/contentvec",
+    "source_revision_scope": "Author repository revision for license and checkpoint link; checkpoint identity is pinned by SHA-256.",
+    "application_repository": "RVC-Project/Retrieval-based-Voice-Conversion-WebUI",
+    "application_revision": "d60cd3d009b7e438f92f8624fa89b710d10c6a39"
+  },
+  {
+    "id": "rvc-hubert-base",
+    "version": "0.1.0",
+    "label": "ContentVec",
+    "license": "MIT",
+    "url": "https://github.com/shirohata/rvc-embedders-onnx/releases/download/v0.1.0/vc-embedders-0.1.0-rvc-hubert-base.zip",
+    "archive": {
+      "name": "vc-embedders-0.1.0-rvc-hubert-base.zip",
+      "size": 231023933,
+      "sha256": "ff6892d02904f923922d978f15a24e9a20951912dfcb6d03fca4abcc43eca6b8"
+    },
+    "members": [
+      {
+        "name": "README.md",
+        "size": 1948,
+        "sha256": "8922de2235823f8bf07c3ab80901ac00d0333e6140653d641c3a23c11be84a89"
+      },
+      {
+        "name": "README.ja.md",
+        "size": 2283,
+        "sha256": "954192d2522593f9604fe49c86eaed29a864d0730bc083e1fd1bd318c02fc439"
+      },
+      {
+        "name": "LICENSE.txt",
+        "size": 1057,
+        "sha256": "feb87a2e0c305de3464cc44077da5393c52d8ca6362d37427157d04ec6f4510d"
+      },
+      {
+        "name": "model.onnx",
+        "size": 378531976,
+        "sha256": "30fe742ecd3d0cd3be6d146c168feac91e4186cc3ef0e44071037f0b5027e743"
+      }
+    ],
+    "source_revision": "d746688a32940f4bee410ed7c87ec9cf8ff04f74",
+    "source_weights": [
+      {
+        "name": "hubert_base.pt",
+        "sha256": "60d936ec5a566776fc392e69ad8b630d14eb588111233fe313436e200a7b187b"
+      }
+    ],
+    "profile": "rvc",
+    "outputs": [
+      {
+        "name": "unit9",
+        "layer": 9,
+        "projection": true,
+        "channels": 256
+      },
+      {
+        "name": "unit12",
+        "layer": 12,
+        "projection": false,
+        "channels": 768
+      }
+    ],
+    "input": {
+      "sample_rate": 16000,
+      "dtype": "float32",
+      "shape": [
+        1,
+        "samples"
+      ],
+      "normalization": "none"
+    },
+    "source_repository": "auspicious3000/contentvec",
+    "source_revision_scope": "Author repository revision for license and checkpoint link; checkpoint identity is pinned by SHA-256.",
+    "application_repository": "RVC-Project/Retrieval-based-Voice-Conversion-WebUI",
+    "application_revision": "81eed5e8f68b6bed1789f682fe78cdd324495afc"
+  },
+  {
+    "id": "applio-contentvec",
+    "version": "0.1.0",
+    "label": "ContentVec",
+    "superseded_by": "rvc-hubert-base",
+    "license": "MIT",
+    "url": "https://github.com/shirohata/rvc-embedders-onnx/releases/download/v0.1.0/vc-embedders-0.1.0-applio-contentvec.zip",
+    "archive": {
+      "name": "vc-embedders-0.1.0-applio-contentvec.zip",
+      "size": 230561465,
+      "sha256": "fe3ad19eaa04a3a0556c09cdbc858c75aff822ac4b332aa5bd3bf6de6f08c768"
+    },
+    "members": [
+      {
+        "name": "README.md",
+        "size": 1883,
+        "sha256": "89ffdacdb49d0b8992929e1b066ab39b526b51d100c8839f03b539b0f1d0a139"
+      },
+      {
+        "name": "README.ja.md",
+        "size": 2212,
+        "sha256": "22f4223ad70b82d244adff569ae867e509f0fe4df71f288c7508e7dc6d5aa141"
+      },
+      {
+        "name": "LICENSE.txt",
+        "size": 1057,
+        "sha256": "feb87a2e0c305de3464cc44077da5393c52d8ca6362d37427157d04ec6f4510d"
+      },
+      {
+        "name": "model.onnx",
+        "size": 377744118,
+        "sha256": "a5a586d87601b33299617fd56f1d6e0310ab68c17b37bd88cfae4e2964540331"
+      }
+    ],
+    "source_revision": "d746688a32940f4bee410ed7c87ec9cf8ff04f74",
+    "source_weights": [
+      {
+        "name": "hubert_base.pt",
+        "sha256": "60d936ec5a566776fc392e69ad8b630d14eb588111233fe313436e200a7b187b"
+      }
+    ],
+    "profile": "applio",
+    "outputs": [
+      {
+        "name": "unit12",
+        "layer": 12,
+        "projection": false,
+        "channels": 768
+      }
+    ],
+    "input": {
+      "sample_rate": 16000,
+      "dtype": "float32",
+      "shape": [
+        1,
+        "samples"
+      ],
+      "normalization": "none"
+    },
+    "source_repository": "auspicious3000/contentvec",
+    "source_revision_scope": "Author repository revision for license and checkpoint link; checkpoint identity is pinned by SHA-256.",
+    "application_repository": "IAHispano/Applio",
+    "application_revision": "5379cf261fa7d8085c3b077aa42dabca7c85310b"
+  },
+  {
+    "id": "applio-chinese-hubert-base",
+    "version": "0.1.0",
+    "label": "Chinese HuBERT (Applio)",
+    "license": "MIT",
+    "url": "https://github.com/shirohata/rvc-embedders-onnx/releases/download/v0.1.0/vc-embedders-0.1.0-applio-chinese-hubert-base.zip",
+    "archive": {
+      "name": "vc-embedders-0.1.0-applio-chinese-hubert-base.zip",
+      "size": 230818778,
+      "sha256": "a0b61e93ec136fd287a7a18ee7199170e89ec07dfc783a600af3dfdc8d0759a0"
+    },
+    "members": [
+      {
+        "name": "README.md",
+        "size": 1850,
+        "sha256": "4802c5506d10157a1cd97911ff9b33af76c40aff823686886e576fda6f2ddad3"
+      },
+      {
+        "name": "README.ja.md",
+        "size": 2203,
+        "sha256": "61dc78e8233a506e0bcd27743fbd830a034d938d3efa09ee442393d5582e26cd"
+      },
+      {
+        "name": "LICENSE.txt",
+        "size": 1036,
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1"
+      },
+      {
+        "name": "model.onnx",
+        "size": 377744127,
+        "sha256": "548f6174ad1572be76c7693001df2253fc850b99db572af7b14784da7e3e5d39"
+      }
+    ],
+    "source_revision": "fce0375452b1dd6c080ac3248d423d4d037bc831",
+    "source_weights": [
+      {
+        "name": "config.json",
+        "sha256": "f6bd1bdef239518d022edcef31243acf344a2afa33d5428e16f221cac09cbcd0"
+      },
+      {
+        "name": "pytorch_model.bin",
+        "sha256": "2fefccd26c2794a583b80f6f7210c721873cb7ebae2c1cde3baf9b27855e24d8"
+      }
+    ],
+    "profile": "applio",
+    "outputs": [
+      {
+        "name": "unit12",
+        "layer": 12,
+        "projection": false,
+        "channels": 768
+      }
+    ],
+    "input": {
+      "sample_rate": 16000,
+      "dtype": "float32",
+      "shape": [
+        1,
+        "samples"
+      ],
+      "normalization": "none"
+    },
+    "source_repository": "TencentGameMate/chinese-hubert-base",
+    "source_revision_scope": "Original publisher model repository revision.",
+    "application_repository": "IAHispano/Applio",
+    "application_revision": "5379cf261fa7d8085c3b077aa42dabca7c85310b"
+  },
+  {
+    "id": "applio-japanese-hubert-base",
+    "version": "0.1.1",
+    "label": "Japanese HuBERT (Applio)",
+    "license": "Apache-2.0",
+    "url": "https://github.com/shirohata/rvc-embedders-onnx/releases/download/v0.1.1/vc-embedders-0.1.1-applio-japanese-hubert-base.zip",
+    "archive": {
+      "name": "vc-embedders-0.1.1-applio-japanese-hubert-base.zip",
+      "size": 231018685,
+      "sha256": "114c4d5ac2c90f562c3d0bfb39136078c60a3c792f768303e9be09c2d115d60c"
+    },
+    "members": [
+      {
+        "name": "README.md",
+        "size": 2459,
+        "sha256": "95e4d3dd194511d3e3728abac473dca1515fa7ee3c23d553dd28eae13cc98bd5"
+      },
+      {
+        "name": "README.ja.md",
+        "size": 2831,
+        "sha256": "6dac73192dca5b84a901f52fe13b6c92704cb90248d2edbbe488d277cb2b6957"
+      },
+      {
+        "name": "LICENSE.txt",
+        "size": 11358,
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      {
+        "name": "MODEL_CARD.md",
+        "size": 3630,
+        "sha256": "9eade4f3a1e20a07ae0933fd799f65a69b414fbc9d921008fe00fd9a905e5d26"
+      },
+      {
+        "name": "model.onnx",
+        "size": 377744128,
+        "sha256": "97754c4452d1e263a9cc4fc4a9c2503bfe5f0892c0290d719084ecfede04e203"
+      }
+    ],
+    "source_revision": "9c86c1a3424e8cddca3e59d01c2ed5477e628fcc",
+    "source_weights": [
+      {
+        "name": "config.json",
+        "sha256": "2cc68fe950504f7468f4e786a31b8bf65c922de2b9f92cd252e3919bed689fe1"
+      },
+      {
+        "name": "pytorch_model.bin",
+        "sha256": "6c023ccb71e4c2b5a324c94fc5ebe12403d3081c5f370df229892419996fd113"
+      }
+    ],
+    "profile": "applio",
+    "outputs": [
+      {
+        "name": "unit12",
+        "layer": 12,
+        "projection": false,
+        "channels": 768
+      }
+    ],
+    "input": {
+      "sample_rate": 16000,
+      "dtype": "float32",
+      "shape": [
+        1,
+        "samples"
+      ],
+      "normalization": "none"
+    },
+    "source_repository": "yky-h/japanese-hubert-base",
+    "source_revision_scope": "Original contributor's mirror revision; config and checkpoint are byte-identical to the pinned Applio distribution.",
+    "application_repository": "IAHispano/Applio",
+    "application_revision": "5379cf261fa7d8085c3b077aa42dabca7c85310b"
+  },
+  {
+    "id": "applio-korean-hubert-base",
+    "version": "0.1.0",
+    "label": "Korean HuBERT (Applio)",
+    "license": "Apache-2.0",
+    "url": "https://github.com/shirohata/rvc-embedders-onnx/releases/download/v0.1.0/vc-embedders-0.1.0-applio-korean-hubert-base.zip",
+    "archive": {
+      "name": "vc-embedders-0.1.0-applio-korean-hubert-base.zip",
+      "size": 351371458,
+      "sha256": "b9213c70c5aa848b4d0daec651869535619d4a16aead19edf111eb36f7e12b80"
+    },
+    "members": [
+      {
+        "name": "README.md",
+        "size": 1767,
+        "sha256": "e326396d130195576abc0e83ce3356c33ff41187527983e00054e47c8fd5ef87"
+      },
+      {
+        "name": "README.ja.md",
+        "size": 2097,
+        "sha256": "e24e92512fa44cda57df96a878246cd37e54073b998eb238ee524dd29fdc8356"
+      },
+      {
+        "name": "LICENSE.txt",
+        "size": 11358,
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      {
+        "name": "model.onnx",
+        "size": 377744126,
+        "sha256": "d3cc737f5b36ef4da64533407c3451486777695fc126810e85c442e30434c2df"
+      }
+    ],
+    "source_revision": "e4d80ff0b7ae7701be69f2f3375316b1c10c4294",
+    "source_weights": [
+      {
+        "name": "config.json",
+        "sha256": "24ea67cacbff255e2848b16d655618b49a164539a20cc9dc3339d4319a4259f3"
+      },
+      {
+        "name": "pytorch_model.bin",
+        "sha256": "931f6232879f8eadf7dbd9e00e1fa4cac61ad269af89d509b2ed75009b1a02c5"
+      }
+    ],
+    "profile": "applio",
+    "outputs": [
+      {
+        "name": "unit12",
+        "layer": 12,
+        "projection": false,
+        "channels": 768
+      }
+    ],
+    "input": {
+      "sample_rate": 16000,
+      "dtype": "float32",
+      "shape": [
+        1,
+        "samples"
+      ],
+      "normalization": "none"
+    },
+    "source_repository": "team-lucid/hubert-base-korean",
+    "source_revision_scope": "Original publisher model repository revision.",
+    "application_repository": "IAHispano/Applio",
+    "application_revision": "5379cf261fa7d8085c3b077aa42dabca7c85310b"
+  },
+  {
+    "id": "applio-spin",
+    "version": "0.1.0",
+    "label": "SPIN (Applio)",
+    "license": "MIT",
+    "url": "https://github.com/shirohata/rvc-embedders-onnx/releases/download/v0.1.0/vc-embedders-0.1.0-applio-spin.zip",
+    "archive": {
+      "name": "vc-embedders-0.1.0-applio-spin.zip",
+      "size": 287615059,
+      "sha256": "50bac61da561626f3f5d793c2c611f4779ea6a5640b712097cd6e11daf1d49d4"
+    },
+    "members": [
+      {
+        "name": "README.md",
+        "size": 2094,
+        "sha256": "47767fa998cdc33470e4ea4e85ccd7cb6dce3fe9e9289e3c7dbc542969a3f135"
+      },
+      {
+        "name": "README.ja.md",
+        "size": 2444,
+        "sha256": "5f04b478e0c7143198410c97d3232216639e9d146f8c6d3e805ba09b4d900bef"
+      },
+      {
+        "name": "LICENSE.txt",
+        "size": 1067,
+        "sha256": "7823c04ca7103c5e6f20b497ed1f4fcfd08356e7a6766c30121cdafb0823fe44"
+      },
+      {
+        "name": "model.onnx",
+        "size": 377744112,
+        "sha256": "53a8cf0f523a7c073de0943bddc86346e0d677a075719211f3abac624d3ff74e"
+      }
+    ],
+    "source_revision": "e908bdd5bf9f18cede26bbbec724b1a4bc7c2f14",
+    "source_weights": [
+      {
+        "name": "config.json",
+        "sha256": "442f4c090139d059dc8426b8a5ce9f2c637f01c556d5f5ec82d7bc26df342610"
+      },
+      {
+        "name": "pytorch_model.bin",
+        "sha256": "057f12bfda54e2d486d86a52a3beb2a07c96a888bc6ac0c382c12ac18dbd500c"
+      }
+    ],
+    "profile": "applio",
+    "outputs": [
+      {
+        "name": "unit12",
+        "layer": 12,
+        "projection": false,
+        "channels": 768
+      }
+    ],
+    "input": {
+      "sample_rate": 16000,
+      "dtype": "float32",
+      "shape": [
+        1,
+        "samples"
+      ],
+      "normalization": "none"
+    },
+    "source_repository": "IAHispano/Applio",
+    "source_revision_scope": "Official Applio model distribution revision; license statement pinned separately.",
+    "application_repository": "IAHispano/Applio",
+    "application_revision": "5379cf261fa7d8085c3b077aa42dabca7c85310b"
+  },
+  {
+    "id": "applio-spin-v2",
+    "version": "0.1.0",
+    "label": "SPIN v2 (Applio)",
+    "license": "MIT",
+    "url": "https://github.com/shirohata/rvc-embedders-onnx/releases/download/v0.1.0/vc-embedders-0.1.0-applio-spin-v2.zip",
+    "archive": {
+      "name": "vc-embedders-0.1.0-applio-spin-v2.zip",
+      "size": 306800583,
+      "sha256": "616faea4ced7fea61c14c6e60797fb1605d4f188c1b1ade00a6606c5be6d9b93"
+    },
+    "members": [
+      {
+        "name": "README.md",
+        "size": 2097,
+        "sha256": "aff4a88a19e5946ca7d81204ea2d541dcf2eb77f83300220f9d62ae32aea5ad6"
+      },
+      {
+        "name": "README.ja.md",
+        "size": 2447,
+        "sha256": "65ebbdae0accb28dd860296ba5d0c315109269ab80736966a5e10d76e8d62543"
+      },
+      {
+        "name": "LICENSE.txt",
+        "size": 1067,
+        "sha256": "7823c04ca7103c5e6f20b497ed1f4fcfd08356e7a6766c30121cdafb0823fe44"
+      },
+      {
+        "name": "model.onnx",
+        "size": 377744115,
+        "sha256": "2c4ada40695712f302520127bd5634ebed05fb3334467ebda313955e2f1d43c0"
+      }
+    ],
+    "source_revision": "e908bdd5bf9f18cede26bbbec724b1a4bc7c2f14",
+    "source_weights": [
+      {
+        "name": "config.json",
+        "sha256": "8d3fbf68edffae2afafaa9083002fdb53a8ccc5fe1c0b6af5f0db1bd9f7fad61"
+      },
+      {
+        "name": "pytorch_model.bin",
+        "sha256": "9a9ac0be326057b17607a988be497793817f8274e987cf691a1b61192510f823"
+      }
+    ],
+    "profile": "applio",
+    "outputs": [
+      {
+        "name": "unit12",
+        "layer": 12,
+        "projection": false,
+        "channels": 768
+      }
+    ],
+    "input": {
+      "sample_rate": 16000,
+      "dtype": "float32",
+      "shape": [
+        1,
+        "samples"
+      ],
+      "normalization": "none"
+    },
+    "source_repository": "IAHispano/Applio",
+    "source_revision_scope": "Official Applio model distribution revision; license statement pinned separately.",
+    "application_repository": "IAHispano/Applio",
+    "application_revision": "5379cf261fa7d8085c3b077aa42dabca7c85310b"
+  }
+]

@@ -3,7 +3,35 @@ use std::path::Path;
 use anyhow::Result;
 use tracing::info;
 
-use super::onnx_meta::{read_model_io, RvcIoNames};
+use super::onnx_meta::{read_model_io, RvcIoNames, StreamFormat};
+
+/// Read descriptive metadata without creating a provider or inference session.
+/// Call from a background worker: the protobuf reader reads the model file.
+pub fn read_model_metadata(path: &Path) -> Result<ModelMetadata> {
+    let io = read_model_io(path)?;
+    Ok(ModelMetadata {
+        sample_rate: io.rvc_sample_rate(),
+        properties: io.metadata,
+    })
+}
+
+/// File-declared properties; absent values must not be treated as runtime defaults.
+pub struct ModelMetadata {
+    pub sample_rate: Option<u32>,
+    pub properties: Vec<(String, String)>,
+}
+
+/// Structural validation without constructing an inference session. Used for
+/// user-supplied support files during setup; role compatibility is still checked
+/// by the shared pipeline when preview starts.
+pub fn validate_onnx_model(path: &Path) -> Result<()> {
+    let io = read_model_io(path)?;
+    anyhow::ensure!(
+        !io.inputs.is_empty() && !io.outputs.is_empty(),
+        "ONNX model has no inputs or outputs"
+    );
+    Ok(())
+}
 
 #[cfg(feature = "ort")]
 use super::sessions::{describe_value_type, load_session};
@@ -28,6 +56,8 @@ pub fn inspect_model(path: &Path) -> Result<()> {
         None,
         TensorRtRunMode::PinnedCpu,
         TensorRtSessionPurpose::Main,
+        // CPU inspect never uses the NvTensorRtRtx runtime cache.
+        false,
     )?;
     println!("Model: {}", path.display());
     println!("Inputs:");
@@ -42,7 +72,13 @@ pub fn inspect_model(path: &Path) -> Result<()> {
             describe_value_type(output.dtype())
         );
     }
-    println!("Opset version: {}", session.opset_for_domain("")?);
+    if let Some(opset) = session.opset_for_domain("") {
+        println!("Opset version: {opset}");
+    } else {
+        // rc.13 represents a missing domain/opset as None. Metadata absence
+        // must not discard the useful I/O report for an otherwise valid model.
+        println!("Opset version: unavailable");
+    }
     if let Ok(metadata) = session.metadata() {
         println!("Metadata:");
         if let Some(name) = metadata.name() {
@@ -124,8 +160,8 @@ fn describe_tensor(tensor: &super::onnx_meta::TensorInfo) -> String {
     format!("{elem}[{}]", dims.join(", "))
 }
 
-pub struct RvcModelInfo {
-    pub expected_feat_channels: i64,
+pub(super) struct RvcModelInfo {
+    pub(super) expected_feat_channels: i64,
     /// Generator I/O names resolved to this model's export convention; threaded
     /// to every binding site so vcclient, RVC WebUI, and third-party converter
     /// exports all load.
@@ -134,8 +170,10 @@ pub struct RvcModelInfo {
     /// recorded. `None` means unknown; the pipeline falls back to the default
     /// `RVC_SAMPLE_RATE`. Threaded so the convert/output windows are sized at the
     /// model's real rate (e.g. 32 kHz) instead of the hardcoded 48 kHz.
-    pub rvc_sample_rate: Option<u32>,
-    pub has_pitch: bool,
+    pub(super) rvc_sample_rate: Option<u32>,
+    /// Streaming-export descriptor (NSF phase / `nsf_noise` contract), or `None`
+    /// for a conventional RVC export. Drives the streaming time state.
+    pub(super) stream: Option<StreamFormat>,
 }
 
 pub(super) fn inspect_contentvec_input_name(
@@ -155,41 +193,54 @@ pub(super) fn inspect_contentvec_input_name(
     Ok(input_name)
 }
 
-pub fn inspect_rvc_model(path: &Path) -> Result<RvcModelInfo> {
+pub(super) fn inspect_rvc_model(path: &Path) -> Result<RvcModelInfo> {
     let io = read_model_io(path)?;
     let io_names = io.resolve_rvc_io_names()?;
     let expected_feat_channels = io.feat_channels(&io_names.feats)?;
-    io.validate_rvc_metadata(&io_names)?;
+    io.validate_rvc_metadata()?;
     let rvc_sample_rate = io.rvc_sample_rate();
-    let has_pitch = io_names.has_pitch;
+    let stream = io.stream_format()?;
     let rnd_desc = io_names
         .rnd
         .as_ref()
         .map(|rnd| format!("{}[1,{},frames]", rnd.name, rnd.channels))
         .unwrap_or_else(|| "none".to_string());
-    let pitch_desc = if has_pitch {
-        format!("pitch={},pitchf={}", io_names.pitch.as_deref().unwrap_or("none"), io_names.pitchf.as_deref().unwrap_or("none"))
-    } else {
-        "disabled".to_string()
-    };
+    let stream_desc = stream
+        .as_ref()
+        .map(|stream| {
+            format!(
+                "v{} frame_hop={} sample_rate={}",
+                stream.version, stream.frame_hop, stream.sample_rate
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
     info!(
-        "inspected RVC model: {} inputs=[{},{},{}] pitch={} rnd={} output={} feat_channels={} sample_rate={}",
+        "inspected RVC model: {} inputs=[{},{},{},{},{}] rnd={} output={} feat_channels={} sample_rate={} stream={}",
         path.display(),
         io_names.feats,
         io_names.p_len,
+        io_names.pitch,
+        io_names.pitchf,
         io_names.sid,
-        pitch_desc,
         rnd_desc,
         io_names.audio,
         expected_feat_channels,
         rvc_sample_rate
             .map(|rate| rate.to_string())
-            .unwrap_or_else(|| "default".to_string())
+            .unwrap_or_else(|| "default".to_string()),
+        stream_desc
     );
     Ok(RvcModelInfo {
         expected_feat_channels,
         io_names,
         rvc_sample_rate,
-        has_pitch,
+        stream,
     })
+}
+
+/// Structural preflight for model pickers, without loading a GPU runtime.
+/// Call on a worker: the shared inspector reads the entire ONNX file. Success
+/// establishes the RVC contract, not provider compatibility or successful audio.
+pub fn validate_rvc_model(path: &Path) -> Result<()> {
+    inspect_rvc_model(path).map(|_| ())
 }

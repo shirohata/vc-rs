@@ -2,10 +2,14 @@ use anyhow::Result;
 
 use crate::dsp;
 
+mod phase_vocoder;
+use phase_vocoder::PhaseVocoder;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmoothingKind {
     Sola,
     Psola,
+    PhaseVocoder,
 }
 
 /// Per-chunk record of how the smoother joined the latest chunk. Diagnostics
@@ -63,6 +67,7 @@ pub struct SolaChunkJoiner {
     // Diagnostics for the most recent `process` call. Stored (not returned) so the
     // hot `process` signature stays a plain `usize`; read via `last_diagnostics`.
     last_diagnostics: JoinDiagnostics,
+    phase_vocoder: Option<Box<PhaseVocoder>>,
 }
 
 impl SolaChunkJoiner {
@@ -81,9 +86,11 @@ impl SolaChunkJoiner {
             weighted_reference: Vec::new(),
             output_buffer: Vec::new(),
             last_diagnostics: JoinDiagnostics::default(),
+            phase_vocoder: None,
         }
     }
 
+    #[cfg(test)]
     fn prime(&mut self, audio: &[f32]) {
         let audio = self.candidate_audio(audio);
         if self.crossfade_samples == 0 || audio.is_empty() {
@@ -123,7 +130,10 @@ impl SolaChunkJoiner {
         }
 
         if self.sola_buffer.is_empty() {
-            self.prime(audio);
+            // `audio` is already the candidate: calling `prime` here would
+            // apply tail_discard a second time and seed the wrong startup seam.
+            self.sola_buffer
+                .extend_from_slice(tail_slice(audio, self.crossfade_samples));
             self.output_buffer.clear();
             self.output_buffer.resize(target_len, 0.0);
             self.last_diagnostics = JoinDiagnostics::default();
@@ -174,7 +184,11 @@ impl SolaChunkJoiner {
         output.extend_from_slice(&audio[sola_offset..output_end]);
         pad_to_len_in_place(output, target_len);
         output.truncate(target_len);
-        vcclient_crossfade(reference, &mut output[..crossfade_len]);
+        if let Some(phase_vocoder) = &mut self.phase_vocoder {
+            phase_vocoder.crossfade(reference, &mut output[..crossfade_len]);
+        } else {
+            vcclient_crossfade(reference, &mut output[..crossfade_len]);
+        }
         self.update_sola_buffer(audio, sola_offset);
 
         self.last_diagnostics = JoinDiagnostics {
@@ -324,28 +338,29 @@ impl PsolaChunkJoiner {
 pub enum ChunkSmoother {
     Sola(SolaChunkJoiner),
     Psola(PsolaChunkJoiner),
+    PhaseVocoder(SolaChunkJoiner),
 }
 
 impl ChunkSmoother {
     #[cfg(test)]
     fn prime(&mut self, audio: &[f32]) {
         match self {
-            Self::Sola(joiner) => joiner.prime(audio),
+            Self::Sola(joiner) | Self::PhaseVocoder(joiner) => joiner.prime(audio),
             Self::Psola(joiner) => joiner.prime(audio),
         }
     }
 
-    fn process(&mut self, audio: &[f32], pitchf: &[f32]) -> usize {
+    pub(crate) fn process(&mut self, audio: &[f32], pitchf: &[f32]) -> usize {
         match self {
-            Self::Sola(joiner) => joiner.process(audio),
+            Self::Sola(joiner) | Self::PhaseVocoder(joiner) => joiner.process(audio),
             Self::Psola(joiner) => joiner.process(audio, pitchf),
         }
     }
 
     /// The most recent joined chunk (model domain), valid after [`Self::process`].
-    fn output(&self) -> &[f32] {
+    pub(crate) fn output(&self) -> &[f32] {
         match self {
-            Self::Sola(joiner) => joiner.output(),
+            Self::Sola(joiner) | Self::PhaseVocoder(joiner) => joiner.output(),
             Self::Psola(joiner) => joiner.inner.output(),
         }
     }
@@ -367,35 +382,56 @@ impl ChunkSmoother {
                 kind: Some(SmoothingKind::Psola),
                 ..joiner.inner.last_diagnostics
             },
+            Self::PhaseVocoder(joiner) => JoinDiagnostics {
+                kind: Some(SmoothingKind::PhaseVocoder),
+                ..joiner.last_diagnostics
+            },
         }
     }
 
     fn candidate_audio<'a>(&self, audio: &'a [f32]) -> &'a [f32] {
         match self {
-            Self::Sola(joiner) => joiner.candidate_audio(audio),
+            Self::Sola(joiner) | Self::PhaseVocoder(joiner) => joiner.candidate_audio(audio),
             Self::Psola(joiner) => joiner.candidate_audio(audio),
         }
     }
 
-    fn chunk_samples(&self) -> usize {
+    pub(crate) fn chunk_samples(&self) -> usize {
         match self {
-            Self::Sola(joiner) => joiner.chunk_samples,
+            Self::Sola(joiner) | Self::PhaseVocoder(joiner) => joiner.chunk_samples,
             Self::Psola(joiner) => joiner.chunk_samples(),
         }
     }
 
     pub fn crossfade_samples(&self) -> usize {
         match self {
-            Self::Sola(joiner) => joiner.crossfade_samples,
+            Self::Sola(joiner) | Self::PhaseVocoder(joiner) => joiner.crossfade_samples,
             Self::Psola(joiner) => joiner.crossfade_samples(),
         }
     }
 
     pub fn sola_search_samples(&self) -> usize {
         match self {
-            Self::Sola(joiner) => joiner.sola_search_samples,
+            Self::Sola(joiner) | Self::PhaseVocoder(joiner) => joiner.sola_search_samples,
             Self::Psola(joiner) => joiner.sola_search_samples(),
         }
+    }
+
+    /// Nominal content held behind the model candidate's end. SOLA can advance
+    /// the selected candidate by up to the search window, but finite cropping
+    /// must use this maximum hold so a later offset never drops the source tail.
+    /// With overlap disabled `last_or_pad_into` selects the final hop directly.
+    pub(crate) fn content_delay_samples(&self) -> usize {
+        let joiner = match self {
+            Self::Sola(joiner) | Self::PhaseVocoder(joiner) => joiner,
+            Self::Psola(joiner) => &joiner.inner,
+        };
+        joiner.tail_discard_samples
+            + if joiner.crossfade_samples == 0 {
+                0
+            } else {
+                joiner.crossfade_samples + joiner.sola_search_samples
+            }
     }
 }
 
@@ -481,16 +517,17 @@ fn psola_offset_with_period_with_scratch(
         ref_energy_plain += y * y;
     }
 
-    // The unweighted window energy slides by one sample per offset (see
-    // `dsp::sola_offset`); only the cross-correlation numerators and the
-    // weighted window energy must be recomputed per offset.
-    let mut window_energy_plain = dsp::dot(&candidate[..frame], &candidate[..frame]);
+    // Match `dsp::sola_offset`'s f64 energy timeline: removing a loud search
+    // prefix in f32 can erase a quiet overlap's positive energy. A NaN plain
+    // score would then discard an otherwise valid pitch-weighted candidate.
+    // Only the numerators and weighted energy need recomputing per offset.
+    let mut window_energy_plain = dsp::energy_f64(&candidate[..frame]);
     let mut best_offset = 0;
     let mut best_score = f32::MIN;
     for offset in 0..=max_offset {
         if offset > 0 {
-            let leaving = candidate[offset - 1];
-            let entering = candidate[offset + frame - 1];
+            let leaving = f64::from(candidate[offset - 1]);
+            let entering = f64::from(candidate[offset + frame - 1]);
             window_energy_plain += entering * entering - leaving * leaving;
         }
         let window = &candidate[offset..offset + frame];
@@ -499,7 +536,8 @@ fn psola_offset_with_period_with_scratch(
         let pitch_score =
             nom_weighted / (window_energy_weighted * ref_energy_weighted + 1e-9).sqrt();
         let nom_plain = dsp::dot(window, reference);
-        let full_score = nom_plain / (window_energy_plain * ref_energy_plain + 1e-9).sqrt();
+        let full_den = (window_energy_plain * f64::from(ref_energy_plain) + 1e-9).sqrt() as f32;
+        let full_score = nom_plain / full_den;
         let score = pitch_score * 0.8 + full_score * 0.2;
         if score.is_finite() && score > best_score {
             best_score = score;
@@ -571,14 +609,10 @@ fn weighted_window_terms(window: &[f32], reference: &[f32], weights: &[f32]) -> 
     let weights = &weights[..n];
     let mut nom = [0.0f32; LANES];
     let mut window_energy = [0.0f32; LANES];
-    let mut w_chunks = window.chunks_exact(LANES);
-    let mut r_chunks = reference.chunks_exact(LANES);
-    let mut wt_chunks = weights.chunks_exact(LANES);
-    for ((cw, cr), cwt) in w_chunks
-        .by_ref()
-        .zip(r_chunks.by_ref())
-        .zip(wt_chunks.by_ref())
-    {
+    let (w_chunks, w_tail) = window.as_chunks::<LANES>();
+    let (r_chunks, r_tail) = reference.as_chunks::<LANES>();
+    let (wt_chunks, wt_tail) = weights.as_chunks::<LANES>();
+    for ((cw, cr), cwt) in w_chunks.iter().zip(r_chunks).zip(wt_chunks) {
         for lane in 0..LANES {
             let xw = cw[lane] * cwt[lane];
             nom[lane] += xw * cr[lane];
@@ -587,12 +621,7 @@ fn weighted_window_terms(window: &[f32], reference: &[f32], weights: &[f32]) -> 
     }
     let mut nom_tail = 0.0;
     let mut energy_tail = 0.0;
-    for ((&x, &y), &weight) in w_chunks
-        .remainder()
-        .iter()
-        .zip(r_chunks.remainder())
-        .zip(wt_chunks.remainder())
-    {
+    for ((&x, &y), &weight) in w_tail.iter().zip(r_tail).zip(wt_tail) {
         let xw = x * weight;
         nom_tail += xw * y;
         energy_tail += xw * x;
@@ -680,7 +709,7 @@ fn model_domain_chunk_samples(config: &ChunkSmootherConfig) -> usize {
 }
 
 fn model_domain_sola_joiner(config: &ChunkSmootherConfig) -> SolaChunkJoiner {
-    // SOLA/PSOLA must stay on the worker side in the model output domain.
+    // All joiners must stay on the worker side in the model output domain.
     // Moving this work to the real-time callback would reintroduce allocation
     // and O(search*fade) processing on the audio thread.
     let chunk_samples = model_domain_chunk_samples(config);
@@ -695,6 +724,13 @@ fn model_domain_sola_joiner(config: &ChunkSmootherConfig) -> SolaChunkJoiner {
 pub fn model_domain_chunk_smoother(config: ChunkSmootherConfig) -> ChunkSmoother {
     match config.kind {
         SmoothingKind::Sola => ChunkSmoother::Sola(model_domain_sola_joiner(&config)),
+        SmoothingKind::PhaseVocoder => {
+            let mut joiner = model_domain_sola_joiner(&config);
+            if joiner.crossfade_samples > 1 {
+                joiner.phase_vocoder = Some(Box::new(PhaseVocoder::new(joiner.crossfade_samples)));
+            }
+            ChunkSmoother::PhaseVocoder(joiner)
+        }
         SmoothingKind::Psola => {
             let chunk_samples = model_domain_chunk_samples(&config);
             ChunkSmoother::Psola(PsolaChunkJoiner::new(
@@ -745,6 +781,11 @@ fn last_or_pad_into(input: &[f32], len: usize, output: &mut Vec<f32>) {
     }
 }
 
+/// Legacy finite-buffer helper. Stateful streams must use `ChunkConverter`,
+/// which retains one output resampler for the entire stream. Calling this
+/// helper repeatedly at different sample rates restarts the filter each time;
+/// its independent `final_tail` conversion must not be appended to such streams.
+///
 /// Runs the chunk smoother on a model-domain chunk and writes the fixed-length
 /// output-domain audio into `out` (cleared first), returning the chosen SOLA
 /// offset. `model_audio` / `model_pitchf` are the model's per-chunk output and
@@ -853,6 +894,15 @@ mod tests {
     }
 
     #[test]
+    fn startup_applies_tail_discard_once_when_priming_overlap() {
+        let mut joiner = SolaChunkJoiner::new(4, 2, 0, 2);
+        joiner.process(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 90.0, 91.0]);
+        assert_eq!(joiner.sola_buffer, [4.0, 5.0]);
+        joiner.process(&[4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 90.0, 91.0]);
+        assert_eq!(joiner.output()[0], 4.0);
+    }
+
+    #[test]
     fn stable_pitch_period_requires_voiced_stable_f0() {
         assert_eq!(
             stable_pitch_period_samples(&[100.0, 102.0, 98.0], 48_000),
@@ -878,6 +928,45 @@ mod tests {
             psola_offset_with_period(&candidate, &reference, 4, 4),
             Some(4)
         );
+    }
+
+    #[test]
+    fn psola_join_preserves_quiet_overlap_after_loud_search_prefix() {
+        let hop = 4_800;
+        let fade = 3_600;
+        let search = 576;
+        let quiet_peak = 0.0004;
+        let mut seed = 2_073_824_166u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+        };
+        let reference: Vec<f32> = (0..fade).map(|_| random() * quiet_peak).collect();
+        let mut candidate: Vec<f32> = (0..search).map(|_| random() * 0.8).collect();
+        candidate.extend_from_slice(&reference);
+        candidate.extend((0..hop).map(|_| random() * quiet_peak));
+        let mut prime = vec![0.0; hop + fade + search];
+        prime[hop + search..].copy_from_slice(&reference);
+
+        // This synthetic overlap passes the low-RMS guard. Previously the
+        // f32 sliding energy rejected its matching offset and leaked the loud
+        // search prefix into the joined output, even with PSOLA still active.
+        let mut joiner = PsolaChunkJoiner::new(hop, fade, search, 0, 48_000);
+        joiner.process(&prime, &[200.0; 21]);
+        let offset = joiner.process(&candidate, &[200.0; 21]);
+        let diagnostics = joiner.inner.last_diagnostics;
+        assert_eq!(offset, search);
+        assert_eq!(diagnostics.pitch_period, Some(240));
+        assert!(!diagnostics.psola_fallback);
+        let peak = joiner
+            .inner
+            .output()
+            .iter()
+            .map(|sample| sample.abs())
+            .fold(0.0, f32::max);
+        assert!(peak <= quiet_peak + 1e-7, "loud prefix leaked: {peak}");
     }
 
     #[test]
@@ -998,7 +1087,11 @@ mod tests {
     fn crossfade_window_is_clamped_below_short_chunks() {
         // 85 ms crossfade would exceed an 80 ms chunk; it must clamp to 3/4 of the
         // chunk so the overlap stays below the hop (the small-chunk artifact fix).
-        for kind in [SmoothingKind::Sola, SmoothingKind::Psola] {
+        for kind in [
+            SmoothingKind::Sola,
+            SmoothingKind::Psola,
+            SmoothingKind::PhaseVocoder,
+        ] {
             let smoother = model_domain_chunk_smoother(smoother_config(kind, 80));
             let chunk = 48_000 * 80 / 1000;
             assert_eq!(smoother.crossfade_samples(), chunk * 3 / 4);
@@ -1009,7 +1102,11 @@ mod tests {
     #[test]
     fn crossfade_window_unchanged_for_large_chunks() {
         // 500 ms chunk leaves the 85 ms crossfade far under the 3/4 cap: untouched.
-        for kind in [SmoothingKind::Sola, SmoothingKind::Psola] {
+        for kind in [
+            SmoothingKind::Sola,
+            SmoothingKind::Psola,
+            SmoothingKind::PhaseVocoder,
+        ] {
             let smoother = model_domain_chunk_smoother(smoother_config(kind, 500));
             assert_eq!(smoother.crossfade_samples(), 48_000 * 85 / 1000);
         }

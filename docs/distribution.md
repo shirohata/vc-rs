@@ -51,6 +51,17 @@ Reference ContentVec and RMVPE models are downloaded only at the user's request
 by `download-models.ps1`; they are third-party files and must not be added to a
 release archive.
 
+The standalone GUI/CLI and VST3 share a fixed catalog for optional vc-embedders
+packages from rvc-embedders-onnx:
+[Japanese HuBERT v0.1.1](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.1)
+and [the other profiles at v0.1.0](https://github.com/shirohata/rvc-embedders-onnx/releases/tag/v0.1.0).
+The catalog pins versioned asset URLs and the final archive/member hashes.
+Never bundle their ZIPs, extracted model caches, or machine-local acquisition
+records. A catalog update requires verification of the published bytes; local
+candidate hashes do not establish publication. Preserve the model-specific
+English/Japanese READMEs and LICENSE beside an acquired ONNX, together with
+`MODEL_CARD.md` when included (Japanese HuBERT).
+
 ## Backend Isolation
 
 Build every distributed binary with one provider feature set. Do not reuse a
@@ -58,7 +69,9 @@ binary produced for another variant.
 
 - Windows ML packages must not contain ONNX Runtime, DirectML, CUDA, cuDNN, or
   TensorRT DLLs. They contain the Windows App SDK bootstrapper and require the
-  Windows App SDK Runtime on the user's machine.
+  Windows App SDK Runtime 2.x (minimum 2.1) on the user's machine.
+  The shared runtime uses ORT API 24; keep that Cargo API feature and the
+  bootstrapper/MSIX minimum runtime requirements aligned when upgrading `ort`.
 - TensorRT packages must not contain ONNX Runtime provider DLLs. They contain
   the matching TensorRT and CUDA runtime DLLs; non-runtime-only packages also
   contain the engine-builder helper and the selected GPU builder resources.
@@ -99,6 +112,24 @@ In particular, verify:
   include the CUDA EULA copied from the selected CUDA install.
 - The [`../CHANGELOG.md`](../CHANGELOG.md) has a finalized entry for the version
   being shipped (see [Versioning](#versioning)).
+
+## Native TensorRT SDK upgrades
+
+The recommended packaging baseline is TensorRT **11.2.1** with CUDA **13.3
+Update 1**. Activate that pair before packaging (see `scripts/README.md`). The
+package entrypoints resolve one complete SDK before building the app/plugin and
+builder helper; `-TensorRtBin` selects both build headers/libraries and staged
+DLLs. Explicit arguments override environment variables, which override numeric
+SDK discovery. Do not use `-SkipBuild`, an old `-BuilderExe`, or `-RuntimeOnly` for
+an SDK-upgrade verification: all binaries and builder resources must be rebuilt
+and staged from the selected SDK. Retain the old SDK separately for rollback.
+
+Versioned native caches rebuild on the first run after an SDK upgrade, so test
+both an empty cache and a second run reusing that cache. Test the staged package
+with SDK directories removed from PATH to detect missing runtime dependencies.
+Continue bundling every GPU builder resource and the licenses from the selected
+SDK/toolkit. Never include SDK headers, models, or local engine/timing caches in
+distributable archives. This upgrade does not update Windows ML's TensorRT RTX EP.
 
 ## Versioning
 

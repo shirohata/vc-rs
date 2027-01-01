@@ -24,7 +24,8 @@ pub mod denoise;
 pub mod dsp;
 pub mod gpu;
 pub mod model_rvc;
+pub mod openvino;
 pub mod sola;
 pub mod validation;
 
-pub use provider::Provider;
+pub use provider::{default_provider, selectable_providers, Provider};

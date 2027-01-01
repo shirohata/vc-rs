@@ -1,7 +1,27 @@
 # Build environment setup (Windows)
 
-Only the **CUDA 13 / TensorRT 11** line is supported. Run scripts from the repo
-root with `pwsh`.
+The recommended GPU baseline is **CUDA 13.3 Update 1 / TensorRT 11.2.1**.
+Automatic discovery stays on the CUDA 13 / TensorRT 11 line. Run scripts from
+the repo root with `pwsh`.
+
+Rust is pinned by [`../rust-toolchain.toml`](../rust-toolchain.toml), including
+Clippy and rustfmt. Local Cargo commands, CI, and packaging use that file;
+`rustup toolchain install` installs the pinned toolchain if needed. A global `rustup update`
+does not advance this repository's compiler. To upgrade, edit the toolchain file
+and validate the CI and release checks together. Avoid `cargo +stable` or
+`RUSTUP_TOOLCHAIN` overrides when validating a release.
+
+`just setup` also installs cargo-deny **0.20.2**, matching the commit-pinned CI
+Action. To update an existing installation without rerunning the full setup:
+
+```powershell
+pwsh -File scripts/install-cargo-deny.ps1
+cargo deny check
+```
+
+When upgrading cargo-deny, update that installer and the CI Action SHA together,
+checking the Action's Dockerfile for the bundled version. The advisory database
+continues to receive updates independently of the tool version.
 
 ## First-time setup
 
@@ -10,15 +30,18 @@ root with `pwsh`.
    workload; needed because the `cc` crate compiles the native TensorRT shim).
    Idempotent. CMake is intentionally NOT required. Use `-Force` to repair.
 
-2. **Login-gated NVIDIA SDKs (manual)** — not scriptable here; downloading
-   requires an NVIDIA Developer login and EULA acceptance, so do this yourself.
-   - CUDA Toolkit **v13.2** — https://developer.nvidia.com/cuda-toolkit-archive
-   - cuDNN **v9.x** — https://developer.nvidia.com/cudnn-downloads
-     (older builds: https://developer.nvidia.com/cudnn-archive)
-   - TensorRT **11** — https://developer.nvidia.com/tensorrt
-     (downloads: https://developer.nvidia.com/tensorrt-download). Extract under
-     `external\nvidia\`; `crates/vc-core/build.rs` auto-discovers the newest
-     `TensorRT-*` folder there.
+2. **NVIDIA SDKs** — install CUDA Toolkit **13.3 Update 1** from
+   https://developer.nvidia.com/cuda-13-3-1-download-archive. Download the
+   **TensorRT 11.2.1 Windows amd64, cuda-13.3 ZIP** from
+   https://developer.nvidia.com/tensorrt/download (NVIDIA Developer login required).
+   Extract under `external\nvidia\`; a direct SDK root or one wrapping
+   `TensorRT-*` directory is supported. Python wheels are not needed for this
+   project's native C++ backend. Keep older installs when rollback is needed.
+   See NVIDIA's [prerequisites](https://docs.nvidia.com/deeplearning/tensorrt/latest/installing-tensorrt/prerequisites.html).
+
+   cuDNN **9.x** is optional for native TensorRT; the separate ORT CUDA backend
+   may need it. Obtain it from https://developer.nvidia.com/cudnn-downloads
+   (older builds: https://developer.nvidia.com/cudnn-archive).
 
 ## Per shell session
 
@@ -27,9 +50,60 @@ root with `pwsh`.
 ```
 
 Dot-source it (not a child shell) so the env applies to your session. It puts
-the matched CUDA/cuDNN/TensorRT on PATH and sets `CUDA_PATH`, `TENSORRT_ROOT`,
-`ORT_CUDA_VERSION`. Auto-discovers paths; override with `-CudaPath` /
-`-TensorRtRoot` / `-CuDnnBin`.
+the matched CUDA/cuDNN/TensorRT on PATH and sets `CUDA_PATH`, `CUDA_HOME`,
+`TENSORRT_ROOT`, and `ORT_CUDA_VERSION`. Selection precedence is explicit
+`-TensorRtRoot` / `-CudaPath`, then environment variables, then discovery.
+An environment CUDA path from a different major is ignored. `-CuDnnBin` remains
+an optional override.
+
+Both Rust build scripts share SDK discovery; activation and packaging share the
+PowerShell resolver. They compare all four numeric version components from
+`NvInferVersion.h` (including the `TRT_*_ENTERPRISE` aliases), require complete
+headers/import libraries/runtime DLLs, and auto-select only TensorRT 11.x.
+An invalid explicit SDK fails instead of silently selecting another install.
+The selected full version is printed during activation/build/packaging.
+
+When upgrading, explicitly select the new SDK and CUDA once if your shell still
+has the old `TENSORRT_ROOT` or `CUDA_PATH`. For example, with the extracted SDK
+root assigned to `$sdkRoot`:
+
+```powershell
+. scripts/activate.ps1 -TensorRtRoot $sdkRoot -CudaPath 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3'
+```
+
+Native caches are stored under `native-trt-<major.minor.patch.build>/build-v2`
+inside the existing cache root. An SDK or native build-revision change rebuilds
+engines and timing caches on first use; later starts reuse them. Revision 2
+excludes engines built before per-device, cross-process build serialization.
+vc-rs workers sharing this cache root serialize builds to avoid incomplete
+phase outputs from concurrent compilation.
+Builds and timing-cache writes hold a device lock on the model worker.
+Old caches are retained for rollback and remain visible to the existing cache
+inspection/clear commands. Windows ML TensorRT RTX
+cache paths are unchanged. Rebuild the app/plugin **and** builder helper for each
+SDK; copying only new runtime DLLs into an old build is not an upgrade workflow.
+
+The native builder and runtime share UTF-8 to Windows wide-path handling for
+engine and timing-cache files. Extended-length paths support caches beyond
+`MAX_PATH`, including GTCRN's multi-input profile directories and non-ASCII user
+directories, without changing system long-path settings or the cache namespace.
+Both native binaries must be rebuilt when updating this shared file-I/O helper.
+With `VC_RS_GTCRN_MODEL` set to a local GTCRN model directory, the opt-in
+`native_tensorrt_long_unicode_cache_round_trip` core test builds under a fresh,
+long Unicode cache path and reloads with the builder unavailable to check cache
+reuse. Activate the SDK and run:
+
+```powershell
+cargo test -p vc-core --no-default-features --features tensorrt,gtcrn `
+    native_tensorrt_long_unicode_cache_round_trip -- --ignored --nocapture
+```
+
+SDK-selection regression tests need no GPU or SDK:
+
+```powershell
+pwsh -File scripts/test-tensorrt-sdk.ps1
+cargo test -p vc-core --test tensorrt_sdk --no-default-features
+```
 
 ## Optional: ASIO audio backend (`--features asio`)
 
@@ -71,11 +145,18 @@ see [`../docs/cli.md`](../docs/cli.md).
 
 ## Verify
 
+Compare chunk joiners with `just compare-smoothers -InputWav clip.wav -Model
+voice.onnx -ChunkMs 100 -CrossfadeMs 50 -SolaSearchMs 12 -KeepArtifacts`.
+It uses `join_sweep.ps1` and retains SOLA/PSOLA/phase-vocoder listening WAVs,
+join CSVs, timing JSONs, and a summary. See the
+[comparison workflow](../docs/cli.md#compare-smoother-quality-and-processing-time)
+for model paths and timing interpretation.
+
 ```powershell
 pwsh -File scripts/verify.ps1
 ```
 
-Runs `cargo test --workspace` then `cargo xtask bundle vc-vst3`. Flags:
+Runs `cargo test --workspace --features tensorrt` then `cargo xtask bundle vc-vst3`. Flags:
 - `-Variant tensorrt` — build the TensorRT bundle instead of the default Windows ML one.
 - `-SkipBundle` — tests only.
 - `-NoNativeTensorRT` — skip the GPU stack and run tests fast.
@@ -314,7 +395,48 @@ feature it has, e.g. `-FeaturesA windowsml` (it still runs with `--provider cpu`
 
 ## Gotcha: STATUS_DLL_NOT_FOUND
 
-Test exes link the native TensorRT shim, so the TensorRT bin must be on PATH
+When the `tensorrt` feature is enabled, test exes link the native TensorRT shim,
+so the TensorRT bin must be on PATH
 (via `activate.ps1`) or they fail to launch with `STATUS_DLL_NOT_FOUND`. To run
 tests without a GPU stack, set `VC_RS_ENABLE_NATIVE_TENSORRT=0` (or use
 `scripts/verify.ps1 -NoNativeTensorRT`).
+## WAV 処理時間の比較
+
+`benchmark-wav.ps1` は同じ入力・モデル・設定で、新しい CLI プロセスを起動して
+繰り返し計測します。事前に対象バックエンドの release CLI をビルドしてください。
+
+```powershell
+./scripts/benchmark-wav.ps1 -InputWav speech.wav -Model voice.onnx `
+  -Embedder assets/content_vec_500.onnx -F0Model assets/rmvpe.onnx `
+  -Provider windowsml-openvino-gpu -ChunkMs 500 -Repeat 3 `
+  -OutputDirectory target/benchmark-gpu
+```
+
+出力には変換 WAV、各回の JSON とログ、`environment.json`、カタログ EP の
+バージョン・パスを取得する `run-N-catalog.log`、`doctor.log` を保存します。
+カタログが情報を返さない場合や非対応ビルドではログと終了コードから取得不可と判断してください。
+環境情報には GPU ドライバ、OS、
+実行ファイル・入力・モデルの SHA256、引数、Git 状態、キャッシュについての注記を含みます。
+外部 tensor を使う ONNX は sidecar の保存・ハッシュ確認も別途必要です。
+`-CacheNote` に実際の条件を記録してください。スクリプトはキャッシュを削除しないため、
+各回はプロセス起動直後ですが「空キャッシュでの計測」とは限りません。
+
+単発では `vc-rs wav ... --performance-report timing.json` を使えます。
+既存のレポートは上書きしません。途中で失敗すると空のレポートが残る場合があります。
+JSON はロード全体、ロード進捗イベント、最初の無音プリロール、初期入力チャンク、
+定常入力チャンク、末尾排出を分離します。`--performance-warmup-chunks`（既定 3）は
+定常集計から除く入力チャンク数で、追加推論や音声処理の変更は行いません。
+短い入力で定常サンプルがなければ統計値は `null` になります。
+
+ContentVec、RMVPE、RVC、推論全体、チャンク処理全体について平均・p95・p99・最大と
+チャンク時間を超えた回数を記録します。百分位は nearest-rank です。
+モデル段階の同期的なホスト経過時間には、その段階で行う転送・同期も含みます。
+チャンク全体は結合・リサンプリングも含み、WAV I/O、事前の RNNoise 処理、
+デバイス待ち・実時間スケジューリングは含みません。超過回数はオフラインの予算比較で、
+実際の音切れ回数ではありません。ロードイベントの間隔には準備処理も含まれるため、
+モデル単体のロード時間とは扱わないでください。
+
+OpenVINO GPU 選択時も現在 RMVPE は CPU で実行されます。指定 provider や段階名だけでは
+GPU 演算割り当てを証明できません。CPU と比較する場合は同じパラメータで別の出力先に
+実行し、音質は既存の `compare-audio.ps1` / `tools/audio_compare` で別途比較してください。
+定常性能の判断には十分に長い実音声と複数回の測定を使ってください。

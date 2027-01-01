@@ -12,42 +12,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use egui::{self, Vec2};
-use nice_plug::prelude::{Editor, ParamSetter};
+use nice_plug::prelude::{AsyncExecutor, Editor, ParamSetter};
 use nice_plug_egui::{create_egui_editor, resizable_window::ResizableWindow, widgets};
 use vc_core::gpu::{list_cuda_devices, GpuDevice};
 use vc_core::validation::CONVERSION_TIMING_LIMITS;
+use vc_core::Provider;
 
 use crate::config::PLUGIN_MIN_EXTRA_CONVERT_MS;
 use crate::params::VcRvcParams;
 use crate::plugin_identity;
 use crate::runtime::{PluginStatus, ReloadWaker, MAX_CHUNK_MS, MIN_CHUNK_MS};
 
+pub(crate) mod embedders;
+pub(crate) mod pickers;
+
 /// Granularity for the millisecond sliders.
 const MS_STEP: u32 = 10;
 const MIN_EXTRA_CONVERT_MS: u32 = PLUGIN_MIN_EXTRA_CONVERT_MS;
 const MAX_EXTRA_CONVERT_MS: u32 = CONVERSION_TIMING_LIMITS.max_extra_convert_ms;
 const GPU_DEVICE_SELECTOR_AVAILABLE: bool = cfg!(any(feature = "cuda", feature = "tensorrt"));
-
-/// Backend choices offered in the GUI, scoped to the providers this package was
-/// actually built with (see `config::PluginConfig::provider`). The variants are
-/// mutually exclusive by cargo feature, so each distributed package shows only
-/// its own backends — e.g. the Windows ML package never lists `cuda`, and the
-/// TensorRT package (no ORT) lists only `tensorrt`.
-#[cfg(feature = "windowsml")]
-const PROVIDER_OPTIONS: &[&str] = &["windowsml", "windowsml-directml", "cpu"];
-
-#[cfg(all(feature = "tensorrt", not(feature = "windowsml")))]
-const PROVIDER_OPTIONS: &[&str] = &["tensorrt"];
-
-#[cfg(all(
-    feature = "cuda",
-    not(feature = "windowsml"),
-    not(feature = "tensorrt")
-))]
-const PROVIDER_OPTIONS: &[&str] = &["cuda", "cpu"];
-
-#[cfg(not(any(feature = "windowsml", feature = "tensorrt", feature = "cuda")))]
-const PROVIDER_OPTIONS: &[&str] = &["cpu"];
 
 /// Shared state handed to the egui update closure.
 pub struct EditorState {
@@ -69,6 +52,10 @@ pub struct EditorState {
     /// during plugin scan, project restore, or from the audio callback.
     gpu_devices: Arc<Mutex<GpuDeviceDiscovery>>,
     gpu_discovery_thread: Option<std::thread::JoinHandle<()>>,
+    openvino_devices: vc_core::openvino::DeviceDiscovery,
+    embedders: embedders::EmbedderPicker,
+    async_executor: AsyncExecutor<crate::VcRvcPlugin>,
+    model_pickers: Arc<pickers::ModelPickers>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -77,6 +64,7 @@ struct GpuDeviceDiscovery {
     error: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)] // Independent plugin-owned handles, shared with the editor.
 pub fn create(
     params: Arc<VcRvcParams>,
     reload: Arc<AtomicBool>,
@@ -84,6 +72,8 @@ pub fn create(
     dirty: Arc<AtomicBool>,
     status: Arc<Mutex<PluginStatus>>,
     reload_waker: Arc<ReloadWaker>,
+    model_pickers: Arc<pickers::ModelPickers>,
+    async_executor: AsyncExecutor<crate::VcRvcPlugin>,
 ) -> Option<Box<dyn Editor>> {
     let egui_state = params.editor_state.clone();
     let (gpu_devices, gpu_discovery_thread) = spawn_gpu_device_discovery();
@@ -96,8 +86,14 @@ pub fn create(
             dirty,
             status,
             reload_waker,
+            model_pickers,
             gpu_devices,
             gpu_discovery_thread,
+            openvino_devices: vc_core::openvino::DeviceDiscovery::default(),
+            embedders: embedders::EmbedderPicker::new(
+                vc_models::cache_dir().map_err(|e| format!("{e:#}")),
+            ),
+            async_executor,
         },
         Default::default(),
         |_, _, _| {},
@@ -128,6 +124,11 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, state: &mut EditorState) {
 }
 
 fn draw_contents(ui: &mut egui::Ui, setter: &ParamSetter, state: &mut EditorState) {
+    state.poll_embedders();
+    if state.embedders.working() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
     ui.heading(plugin_identity::NAME);
 
     // Status line (updated by the worker thread).
@@ -136,7 +137,10 @@ fn draw_contents(ui: &mut egui::Ui, setter: &ParamSetter, state: &mut EditorStat
         .lock()
         .map(|s| s.clone())
         .unwrap_or_else(|_| PluginStatus::new("status unavailable"));
-    ui.label(format!("Status: {}", status.summary));
+    ui.label(format!(
+        "Status: {}",
+        backend_status_summary(&status.summary)
+    ));
     if let Some(detail) = status.detail {
         egui::CollapsingHeader::new("Error details")
             .default_open(false)
@@ -146,98 +150,8 @@ fn draw_contents(ui: &mut egui::Ui, setter: &ParamSetter, state: &mut EditorStat
     }
     ui.separator();
 
-    // Snapshot current settings for display, releasing the lock immediately.
-    let (model, embedder, f0_model, provider, gpu_device_id) = {
-        let s = state.params.settings.read().unwrap();
-        (
-            s.model.clone(),
-            s.embedder.clone(),
-            s.f0_model.clone(),
-            s.provider.clone(),
-            s.gpu_device_id,
-        )
-    };
-
-    ui.label("Models (.onnx)");
-    if file_row(ui, "RVC model", &model) {
-        spawn_picker(state, ModelKind::Rvc);
-    }
-    if file_row(ui, "Embedder", &embedder) {
-        spawn_picker(state, ModelKind::Embedder);
-    }
-    if file_row(ui, "F0 (RMVPE)", &f0_model) {
-        spawn_picker(state, ModelKind::F0);
-    }
-
-    ui.separator();
-    ui.horizontal(|ui| {
-        ui.label("Backend");
-        egui::ComboBox::from_id_salt("provider")
-            .selected_text(provider.to_uppercase())
-            .show_ui(ui, |ui| {
-                for &option in PROVIDER_OPTIONS {
-                    if ui
-                        .selectable_label(provider == option, option.to_uppercase())
-                        .clicked()
-                        && provider != option
-                    {
-                        state.params.settings.write().unwrap().provider = option.to_string();
-                        mark_dirty(state);
-                    }
-                }
-            });
-        if gpu_device_selector_visible(&provider) {
-            let mut selected_gpu_device_id = gpu_device_id;
-            if gpu_device_control(ui, &mut selected_gpu_device_id, &state.gpu_devices) {
-                state.params.settings.write().unwrap().gpu_device_id = selected_gpu_device_id;
-                mark_dirty(state);
-            }
-        }
-        let loading = state.loading.load(Ordering::SeqCst);
-        if ui
-            .add_enabled(!loading, egui::Button::new("Load / Reload"))
-            .clicked()
-            && state
-                .loading
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        {
-            state.reload.store(true, Ordering::SeqCst);
-            // Wake the worker so it picks up the request immediately, even if the
-            // host is idle and not driving process() (no input wakes arriving).
-            state.reload_waker.wake();
-        }
-        if state.dirty.load(Ordering::Relaxed) {
-            ui.colored_label(
-                egui::Color32::from_rgb(220, 180, 60),
-                "● unapplied — click Load / Reload",
-            );
-        }
-    });
-
-    // Latency / context sliders (10 ms steps). Applied on Load / Reload.
-    let (chunk_ms, extra_convert_ms) = {
-        let s = state.params.settings.read().unwrap();
-        (s.chunk_ms, s.extra_convert_ms)
-    };
-    if let Some(v) = ms_slider(ui, "Chunk", chunk_ms, MIN_CHUNK_MS, MAX_CHUNK_MS) {
-        state.params.settings.write().unwrap().chunk_ms = v;
-        mark_dirty(state);
-    }
-    if let Some(v) = ms_slider(
-        ui,
-        "Extra convert",
-        extra_convert_ms,
-        MIN_EXTRA_CONVERT_MS,
-        MAX_EXTRA_CONVERT_MS,
-    ) {
-        state.params.settings.write().unwrap().extra_convert_ms = v;
-        mark_dirty(state);
-    }
-    ui.small("Chunk = latency vs. context. Extra convert = extra model context.");
-
-    ui.separator();
-    ui.label("Live parameters");
+    ui.heading("Live controls");
+    ui.small("Changes apply immediately and can be automated in your DAW.");
     egui::Grid::new("params").num_columns(2).show(ui, |ui| {
         ui.label("Pitch");
         ui.add(widgets::ParamSlider::for_param(
@@ -277,8 +191,221 @@ fn draw_contents(ui: &mut egui::Ui, setter: &ParamSetter, state: &mut EditorStat
         ui.end_row();
     });
 
-    // Gate attack/release/floor are static (applied on Load / Reload), so they
-    // sit with the other staged settings rather than the live DAW parameters.
+    ui.separator();
+    draw_setup(ui, state);
+}
+
+fn draw_setup(ui: &mut egui::Ui, state: &mut EditorState) {
+    ui.heading("Setup");
+    ui.small("Models, backend, chunk, Extra convert, and gate timing apply on Load / Reload.");
+    ui.horizontal_wrapped(|ui| {
+        let loading = state.loading.load(Ordering::SeqCst);
+        if ui
+            .add_enabled(
+                !loading && !state.embedders.pending(),
+                egui::Button::new("Load / Reload"),
+            )
+            .clicked()
+            && state
+                .loading
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            state.reload.store(true, Ordering::SeqCst);
+            // Wake the worker so it picks up the request immediately, even if the
+            // host is idle and not driving process() (no input wakes arriving).
+            state.reload_waker.wake();
+        }
+        if state.dirty.load(Ordering::Relaxed) {
+            ui.colored_label(egui::Color32::from_rgb(220, 180, 60), "Unapplied changes");
+        }
+    });
+    if state.embedders.pending() {
+        ui.small("Acquire the selected embedder before loading.");
+    }
+
+    // New instances expose setup; configured instances prioritize live controls.
+    // The apply action stays outside the fold so pending edits remain actionable.
+    let needs_models = {
+        let settings = state.params.settings.read().unwrap();
+        settings.model.as_os_str().is_empty()
+            || settings.embedder.as_os_str().is_empty()
+            || settings.f0_model.as_os_str().is_empty()
+    };
+    egui::CollapsingHeader::new("Models and conversion settings")
+        .default_open(needs_models)
+        .show(ui, |ui| {
+            draw_staged_settings(ui, state);
+        });
+}
+
+fn draw_staged_settings(ui: &mut egui::Ui, state: &mut EditorState) {
+    // Snapshot current settings for display, releasing the lock immediately.
+    let (model, f0_model, provider, gpu_device_id) = {
+        let s = state.params.settings.read().unwrap();
+        (
+            s.model.clone(),
+            s.f0_model.clone(),
+            s.provider.clone(),
+            s.gpu_device_id,
+        )
+    };
+
+    ui.label("Models (.onnx)");
+    if file_row(ui, "RVC model", &model) {
+        spawn_picker(state, ModelKind::Rvc);
+    }
+    state.draw_embedder(ui);
+    if file_row(ui, "F0 (RMVPE)", &f0_model) {
+        spawn_picker(state, ModelKind::F0);
+    }
+
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Backend");
+        let mut selected_provider =
+            Provider::from_name(&provider).unwrap_or(vc_core::default_provider());
+        let mut backend = selected_provider.backend();
+        let mut provider_changed = false;
+        egui::ComboBox::from_id_salt("provider")
+            .selected_text(backend.display_name())
+            .show_ui(ui, |ui| {
+                // Build's base backends plus the host device's live Windows ML
+                // catalog EPs (cached in vc-core), so the package offers what is
+                // actually usable rather than a fixed per-build list.
+                for candidate in vc_core::selectable_providers()
+                    .into_iter()
+                    .filter(|p| p.backend() == *p)
+                {
+                    if ui
+                        .selectable_value(&mut backend, candidate, candidate.display_name())
+                        .changed()
+                    {
+                        selected_provider = if backend == Provider::WindowsMlOpenVino {
+                            Provider::WindowsMlOpenVinoCpu
+                        } else {
+                            backend
+                        };
+                        provider_changed = true;
+                    }
+                }
+            });
+        if let Some(label) = selected_provider.openvino_device_label() {
+            state.openvino_devices.poll();
+            let availability = &state.openvino_devices.status;
+            if availability.show_picker() {
+                ui.label("Device");
+                egui::ComboBox::from_id_salt("openvino-device")
+                    .selected_text(if selected_provider == Provider::WindowsMlOpenVino {
+                        label.to_owned()
+                    } else {
+                        format!("{label} ({})", availability.label(selected_provider))
+                    })
+                    .show_ui(ui, |ui| {
+                        for &candidate in Provider::OPENVINO_DEVICES {
+                            provider_changed |= ui
+                                .add_enabled_ui(
+                                    availability.availability(candidate) != Some(false),
+                                    |ui| {
+                                        ui.selectable_value(
+                                            &mut selected_provider,
+                                            candidate,
+                                            format!(
+                                                "{} ({})",
+                                                candidate.openvino_device_label().unwrap(),
+                                                availability.label(candidate)
+                                            ),
+                                        )
+                                    },
+                                )
+                                .inner
+                                .changed();
+                        }
+                    });
+            }
+            let mut download = false;
+            let mut retry = false;
+            if matches!(
+                availability,
+                vc_core::openvino::DeviceStatus::DownloadRequired
+            ) {
+                ui.small("Download OpenVINO to check available devices.");
+                download = ui.button("Download and check").clicked();
+            }
+            if matches!(availability, vc_core::openvino::DeviceStatus::Downloading) {
+                ui.spinner();
+                ui.small("Downloading and preparing OpenVINO...");
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            if matches!(
+                availability,
+                vc_core::openvino::DeviceStatus::Checking
+                    | vc_core::openvino::DeviceStatus::NotStarted
+            ) {
+                ui.small("Checking OpenVINO devices...");
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            if let vc_core::openvino::DeviceStatus::Unknown(error) = availability {
+                ui.small("Could not verify OpenVINO devices. Hover for details.")
+                    .on_hover_text(error);
+                retry = ui.button("Retry device check").clicked();
+            }
+            if availability.availability(selected_provider) == Some(false) {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    "Selected device is unavailable. Choose an available device.",
+                );
+            }
+            if download {
+                state.openvino_devices.download_and_check();
+            } else if retry {
+                state.openvino_devices.retry();
+            }
+        }
+        if provider_changed {
+            state.params.settings.write().unwrap().provider = selected_provider.label().to_owned();
+            mark_dirty(state);
+        }
+        if gpu_device_selector_visible(selected_provider.label()) {
+            let mut selected_gpu_device_id = gpu_device_id;
+            if gpu_device_control(ui, &mut selected_gpu_device_id, &state.gpu_devices) {
+                state.params.settings.write().unwrap().gpu_device_id = selected_gpu_device_id;
+                mark_dirty(state);
+            }
+        }
+    });
+
+    if let Some(hint) = Provider::from_name(&provider).and_then(Provider::display_hint) {
+        ui.small(hint);
+    }
+
+    // Latency / context sliders (10 ms steps). Applied on Load / Reload.
+    let (chunk_ms, extra_convert_ms) = {
+        let s = state.params.settings.read().unwrap();
+        (s.chunk_ms, s.extra_convert_ms)
+    };
+    if let Some(v) = ms_slider(ui, "Chunk", chunk_ms, MIN_CHUNK_MS, MAX_CHUNK_MS) {
+        state.params.settings.write().unwrap().chunk_ms = v;
+        mark_dirty(state);
+    }
+    if let Some(v) = ms_slider(
+        ui,
+        "Extra convert",
+        extra_convert_ms,
+        MIN_EXTRA_CONVERT_MS,
+        MAX_EXTRA_CONVERT_MS,
+    ) {
+        state.params.settings.write().unwrap().extra_convert_ms = v;
+        mark_dirty(state);
+    }
+    ui.small("Chunk = latency vs. context. Extra convert = extra model context.");
+
+    // Keep these controls in the staged section: unlike the gate toggle and
+    // threshold, attack/release/floor require a worker reload.
+    ui.separator();
+    ui.label("Gate timing");
     let (gate_attack_ms, gate_release_ms, gate_floor) = {
         let s = state.params.settings.read().unwrap();
         (
@@ -300,8 +427,7 @@ fn draw_contents(ui: &mut egui::Ui, setter: &ParamSetter, state: &mut EditorStat
         mark_dirty(state);
     }
 
-    ui.separator();
-    ui.small("Model / backend / chunk edits apply when you click Load / Reload. Other latency settings (crossfade, SOLA, extra-convert) come from the config file and apply on reinstantiation.");
+    ui.small("Crossfade length and SOLA search are configured in the config file and apply on reinstantiation.");
 }
 
 /// A labelled control: the name + Browse button on one line, and the current
@@ -329,10 +455,13 @@ fn file_row(ui: &mut egui::Ui, label: &str, current: &Path) -> bool {
 fn ms_slider(ui: &mut egui::Ui, label: &str, current: u32, min: u32, max: u32) -> Option<u32> {
     ui.horizontal(|ui| {
         ui.label(label);
-        let mut v = current.clamp(min, max);
+        let mut v = current;
         let changed = ui
             .add(
                 egui::Slider::new(&mut v, min..=max)
+                    // Merely showing an invalid saved value must not silently
+                    // snap it before the worker can report the validation error.
+                    .clamping(egui::SliderClamping::Edits)
                     .step_by(MS_STEP as f64)
                     .suffix(" ms"),
             )
@@ -369,7 +498,7 @@ enum ModelKind {
     F0,
 }
 
-/// Open the native file dialog on a separate thread and stage the chosen path
+/// Open the native file dialog on a plugin-owned thread and stage the chosen path
 /// into the persisted settings (marking it dirty; not applied until the user
 /// clicks Load / Reload). Running the modal dialog off the GUI thread is
 /// required: rfd pumps a nested message loop, and doing that inside the
@@ -378,7 +507,7 @@ enum ModelKind {
 fn spawn_picker(state: &EditorState, kind: ModelKind) {
     let params = state.params.clone();
     let dirty = state.dirty.clone();
-    std::thread::spawn(move || {
+    let result = state.model_pickers.spawn(move || {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("ONNX model", &["onnx"])
             .pick_file()
@@ -386,13 +515,22 @@ fn spawn_picker(state: &EditorState, kind: ModelKind) {
             if let Ok(mut settings) = params.settings.write() {
                 match kind {
                     ModelKind::Rvc => settings.model = path,
-                    ModelKind::Embedder => settings.embedder = path,
+                    ModelKind::Embedder => {
+                        settings.embedder = path;
+                        settings.embedder_package = None;
+                    }
                     ModelKind::F0 => settings.f0_model = path,
                 }
             }
             dirty.store(true, Ordering::SeqCst);
         }
     });
+    if let Err(error) = result {
+        *state.status.lock().unwrap() = PluginStatus {
+            summary: "file picker failed".into(),
+            detail: Some(error.to_string()),
+        };
+    }
 }
 
 fn spawn_gpu_device_discovery() -> (
@@ -433,7 +571,11 @@ fn spawn_gpu_device_discovery() -> (
 }
 
 fn gpu_device_selector_visible(provider: &str) -> bool {
-    GPU_DEVICE_SELECTOR_AVAILABLE && matches!(provider, "cuda" | "tensorrt")
+    // Capability lives on `Provider`; parse the stored string and ask it, so the
+    // VST3 and GUI can't drift from the engine's notion of a GPU backend.
+    GPU_DEVICE_SELECTOR_AVAILABLE
+        && vc_core::Provider::from_name(provider)
+            .is_some_and(vc_core::Provider::shows_gpu_device_selector)
 }
 
 fn gpu_device_control(
@@ -486,6 +628,19 @@ fn gpu_device_label(selected_id: u32, devices: &[GpuDevice]) -> String {
         .unwrap_or_else(|| format!("Unavailable: device {selected_id}"))
 }
 
+// Translate only the worker's known running summary. Keep diagnostics intact,
+// and use the applied provider from that summary, never the staged UI setting.
+fn backend_status_summary(summary: &str) -> String {
+    if let Some(provider) = summary
+        .strip_prefix("running (")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(Provider::from_name)
+    {
+        return format!("running (configured backend: {})", provider.display_name());
+    }
+    summary.to_owned()
+}
+
 fn mark_dirty(state: &EditorState) {
     state.dirty.store(true, Ordering::SeqCst);
 }
@@ -493,6 +648,40 @@ fn mark_dirty(state: &EditorState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_status_describes_applied_configuration_and_preserves_diagnostics() {
+        for (token, display) in [
+            ("windowsml", "Windows ML (automatic)"),
+            ("windowsml-directml", "DirectML (GPU)"),
+            ("windowsml-openvino-gpu", "OpenVINO (GPU)"),
+            ("windowsml-openvino-npu", "OpenVINO (NPU)"),
+        ] {
+            assert_eq!(
+                backend_status_summary(&format!("running ({token})")),
+                format!("running (configured backend: {display})")
+            );
+        }
+        for unchanged in [
+            "loading…",
+            "load failed: windowsml-directml: device unavailable",
+            "running (unknown-future-provider)",
+        ] {
+            assert_eq!(backend_status_summary(unchanged), unchanged);
+        }
+    }
+
+    #[test]
+    fn displaying_chunk_slider_does_not_round_invalid_persisted_values() {
+        let context = egui::Context::default();
+        for chunk_ms in [19, 25, 2001] {
+            let mut edited = None;
+            let _ = context.run_ui(egui::RawInput::default(), |ui| {
+                edited = ms_slider(ui, "Chunk", chunk_ms, MIN_CHUNK_MS, MAX_CHUNK_MS);
+            });
+            assert_eq!(edited, None, "display silently changed {chunk_ms} ms");
+        }
+    }
 
     #[test]
     fn gpu_device_label_preserves_unknown_saved_id() {

@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use rtrb::RingBuffer;
@@ -16,8 +17,8 @@ use vc_core::model_rvc::{
 };
 use vc_core::sola::SmoothingKind;
 use vc_core::validation::{
-    validate_conversion_timing, validate_non_negative_f32, validate_unit_interval,
-    ConversionTiming, CONVERSION_TIMING_LIMITS,
+    validate_conversion_timing, validate_non_negative_f32, validate_rvc_chunk_ms,
+    validate_unit_interval, ConversionTiming, RvcChunkTiming, CONVERSION_TIMING_LIMITS,
 };
 use vc_core::Provider;
 
@@ -26,6 +27,20 @@ use crate::audio::{self, AudioStream, RealtimeAudio};
 const INPUT_QUEUE_CHUNKS: usize = 4;
 const OUTPUT_QUEUE_CHUNKS: usize = 4;
 const COMMAND_CAPACITY: usize = 8;
+
+#[cfg(test)]
+thread_local! { static MODEL_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+thread_local! { static FAIL_NEXT_PLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+#[cfg(test)]
+#[path = "realtime/clock_tests.rs"]
+mod clock_tests;
+mod device_test;
+mod reconfigure;
+use device_test::DeviceTestSession;
+pub use device_test::{DeviceTestConfig, DeviceTestSnapshot, TestOutput};
+use reconfigure::{DenoiserChange, DeviceChange, ReconfigureMailbox, RetainedModel};
 
 /// OS audio host / API. Modelled on cpal's `HostId` (the canonical serialized
 /// tokens match: `wasapi`/`asio`/`coreaudio`/`alsa`/`jack`), so the same enum
@@ -73,9 +88,10 @@ impl Default for AudioHost {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Smoother {
-    #[default]
     Sola,
     Psola,
+    #[default]
+    PhaseVocoder,
 }
 
 impl Smoother {
@@ -83,6 +99,7 @@ impl Smoother {
         match self {
             Self::Sola => SmoothingKind::Sola,
             Self::Psola => SmoothingKind::Psola,
+            Self::PhaseVocoder => SmoothingKind::PhaseVocoder,
         }
     }
 }
@@ -126,8 +143,8 @@ pub struct RealtimeConfig {
     // GTCRN model directory (holds gtcrn_stream.onnx). Required only when
     // `denoiser_mode == Gtcrn`; ignored otherwise.
     pub gtcrn_model_dir: Option<PathBuf>,
-    // Denoiser mode and gate attack/release/floor are static (set at load);
-    // the gate threshold is live (see `LiveParams`).
+    // Gate shaping remains load-scoped; standalone method changes use the
+    // prepared-denoiser control path, and threshold uses LiveParams.
     pub noise_gate_shaping: NoiseGateShaping,
     pub output_dynamics: OutputDynamicsConfig,
     pub passthrough: bool,
@@ -155,7 +172,7 @@ impl Default for RealtimeConfig {
             chunk_ms: 500,
             crossfade_ms: 85,
             sola_search_ms: 12,
-            smoother: Smoother::Sola,
+            smoother: Smoother::default(),
             rvc_output_tail_discard_ms: 10,
             extra_convert_ms: 100,
             f0: F0Config::default(),
@@ -172,18 +189,7 @@ impl Default for RealtimeConfig {
 
 impl RealtimeConfig {
     fn has_complete_model_set(&self) -> bool {
-        let Some(model_path) = self.model.as_ref() else {
-            return false;
-        };
-        if self.embedder.is_none() {
-            return false;
-        }
-        if let Ok(info) = vc_core::inspect_rvc_model(model_path) {
-            if info.has_pitch && self.f0_model.is_none() {
-                return false;
-            }
-        }
-        true
+        self.model.is_some() && self.embedder.is_some() && self.f0_model.is_some()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -203,6 +209,11 @@ impl RealtimeConfig {
             },
             CONVERSION_TIMING_LIMITS,
         )?;
+        // A complete model set is loaded even if the session starts in
+        // passthrough, because live switching can activate RVC later.
+        if self.has_complete_model_set() || !self.passthrough {
+            validate_rvc_chunk_ms(self.chunk_ms)?;
+        }
         validate_unit_interval("RMS mix rate", self.output_dynamics.rms_mix_rate)?;
         validate_non_negative_f32("F0 threshold", self.f0.f0_threshold)?;
         validate_non_negative_f32("silence threshold", self.f0.silence_threshold)?;
@@ -214,22 +225,30 @@ impl RealtimeConfig {
         validate_unit_interval("noise gate floor", self.noise_gate_shaping.floor)?;
         validate_non_negative_f32("target output RMS", self.output_dynamics.target_output_rms)?;
         validate_non_negative_f32("max output gain", self.output_dynamics.max_output_gain)?;
-        if !self.passthrough {
-            if self.model.is_none() || self.embedder.is_none() {
-                bail!("RVC model and embedder are required");
-            }
-            if let Some(model_path) = self.model.as_ref() {
-                if let Ok(info) = vc_core::inspect_rvc_model(model_path) {
-                    if info.has_pitch && self.f0_model.is_none() {
-                        bail!("F0-enabled RVC model requires an F0 model (RMVPE)");
-                    }
-                }
-            }
+        if !self.passthrough
+            && (self.model.is_none() || self.embedder.is_none() || self.f0_model.is_none())
+        {
+            bail!("model, embedder, and F0 model are required");
         }
         if self.denoiser_mode == DenoiserMode::Gtcrn && self.gtcrn_model_dir.is_none() {
             bail!("GTCRN denoiser requires a model directory (gtcrn_model_dir)");
         }
         Ok(())
+    }
+
+    fn chunk_samples(&self, input_rate: u32, output_rate: u32) -> Result<(usize, usize)> {
+        if self.has_complete_model_set() {
+            let timing = RvcChunkTiming::from_ms(self.chunk_ms, input_rate)?;
+            Ok((
+                timing.input_chunk_samples,
+                timing.samples_at_rate(output_rate)?,
+            ))
+        } else {
+            Ok((
+                dsp::chunk_samples_for_rate(input_rate, self.chunk_ms),
+                dsp::chunk_samples_for_rate(output_rate, self.chunk_ms),
+            ))
+        }
     }
 
     /// Builds the borrowed `RvcPipelineConfig` for the realtime worker, mapping
@@ -257,7 +276,7 @@ impl RealtimeConfig {
             model: self.model.as_ref().expect("validated"),
             embedder: self.embedder.as_ref().expect("validated"),
             embedder_output: self.embedder_output.as_deref(),
-            f0_model: self.f0_model.as_deref(),
+            f0_model: self.f0_model.as_ref().expect("validated"),
             provider: self.provider,
             gpu_priority: self.gpu_priority,
             gpu_device_id: self.gpu_device_id,
@@ -280,6 +299,32 @@ impl RealtimeConfig {
     }
 }
 
+/// Last successfully applied GUI-editable runtime settings, independent of the
+/// most recent request's success/failure. Keep device selection intent separate
+/// from the resolved endpoint: `None` means the user selected Default.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AppliedRuntimeConfig {
+    pub input_host: AudioHost,
+    pub input_device: Option<String>,
+    pub output_host: AudioHost,
+    pub output_device: Option<String>,
+    pub denoiser_mode: DenoiserMode,
+    pub gtcrn_model_dir: Option<PathBuf>,
+}
+
+impl AppliedRuntimeConfig {
+    fn from_config(config: &RealtimeConfig) -> Self {
+        Self {
+            input_host: config.input_host,
+            input_device: config.input_device.clone(),
+            output_host: config.output_host,
+            output_device: config.output_device.clone(),
+            denoiser_mode: config.denoiser_mode,
+            gtcrn_model_dir: config.gtcrn_model_dir.clone(),
+        }
+    }
+}
+
 // `LiveParams` itself now lives in vc-core (re-exported via `lib.rs`) so the
 // per-chunk live-update path is shared with the VST3 host callback; this is the
 // lock-free worker-facing mirror that the audio side never touches.
@@ -291,7 +336,6 @@ struct AtomicLiveParams {
     output_gain: AtomicU32,
     noise_gate_enabled: AtomicBool,
     noise_gate_threshold: AtomicU32,
-    auto_predict_f0: AtomicBool,
 }
 
 impl AtomicLiveParams {
@@ -302,6 +346,12 @@ impl AtomicLiveParams {
     }
 
     fn store(&self, value: LiveParams) {
+        self.store_controls(value);
+        self.noise_gate_enabled
+            .store(value.noise_gate_enabled, Ordering::Relaxed);
+    }
+
+    fn store_controls(&self, value: LiveParams) {
         self.pitch_shift
             .store(value.pitch_shift.to_bits(), Ordering::Relaxed);
         self.speaker_id.store(value.speaker_id, Ordering::Relaxed);
@@ -309,12 +359,8 @@ impl AtomicLiveParams {
             .store(value.input_gain.to_bits(), Ordering::Relaxed);
         self.output_gain
             .store(value.output_gain.to_bits(), Ordering::Relaxed);
-        self.noise_gate_enabled
-            .store(value.noise_gate_enabled, Ordering::Relaxed);
         self.noise_gate_threshold
             .store(value.noise_gate_threshold.to_bits(), Ordering::Relaxed);
-        self.auto_predict_f0
-            .store(value.auto_predict_f0, Ordering::Relaxed);
     }
 
     fn load(&self) -> LiveParams {
@@ -325,7 +371,6 @@ impl AtomicLiveParams {
             output_gain: f32::from_bits(self.output_gain.load(Ordering::Relaxed)),
             noise_gate_enabled: self.noise_gate_enabled.load(Ordering::Relaxed),
             noise_gate_threshold: f32::from_bits(self.noise_gate_threshold.load(Ordering::Relaxed)),
-            auto_predict_f0: self.auto_predict_f0.load(Ordering::Relaxed),
         }
     }
 }
@@ -342,6 +387,16 @@ pub enum EngineState {
 
 #[derive(Clone, Debug, Default)]
 pub struct EngineStatusSnapshot {
+    /// Changes only after a newly requested conversion session starts. Frontends
+    /// must not confirm a preview using a stale Running snapshot from its predecessor.
+    pub session_revision: u64,
+    pub reconfiguration_revision: u64,
+    pub reconfiguration_error: Option<String>,
+    /// Audio reconfiguration can resume a retained model after either endpoint
+    /// fails. The original input-era name is retained for API compatibility.
+    pub input_recoverable: bool,
+    /// Authoritative applied state, also present after a later request fails.
+    pub applied_runtime: Option<AppliedRuntimeConfig>,
     pub state: EngineState,
     pub message: String,
     pub detail: Option<String>,
@@ -349,6 +404,9 @@ pub struct EngineStatusSnapshot {
     pub output_device: String,
     pub input_sample_rate: u32,
     pub output_sample_rate: u32,
+    /// Negotiated endpoint formats, captured off the audio callback path.
+    pub input_format: String,
+    pub output_format: String,
     pub passthrough_live_switchable: bool,
 }
 
@@ -363,48 +421,101 @@ pub struct DeviceList {
 pub struct TelemetrySnapshot {
     pub chunks: u64,
     pub inference_us: u64,
+    pub processing_us: u64,
+    /// Nominal content hold in output samples; not device-to-device latency.
+    /// None before the first RVC chunk and while passthrough is active.
+    pub content_delay_samples: Option<u64>,
     pub input_rms: f32,
     pub output_rms: f32,
+    /// Device input peak after live gain, before clipping and denoising.
+    pub input_peak: f32,
+    /// Peak of the assembled output chunk sent to the device queue.
+    pub output_peak: f32,
     pub input_overruns: u64,
     pub output_underruns: u64,
     pub output_dropped_samples: u64,
     pub output_buffer_samples: u64,
+    /// Device ASRC correction; positive means more output samples per input hop.
+    pub output_clock_correction_ppm: f32,
+    /// Learned queue phase at the pre-inference hop boundary (not total latency).
+    pub output_clock_target_samples: u64,
+    pub output_reserve_samples: u64,
+    pub output_resample_delay_samples: Option<u64>,
 }
 
 #[derive(Default)]
 struct Telemetry {
     chunks: AtomicU64,
     inference_us: AtomicU64,
+    processing_us: AtomicU64,
+    // Zero encodes unknown; sample count + 1 encodes a known value, including
+    // zero. One atomic avoids racing a validity flag against the sample count.
+    content_delay_encoded: AtomicU64,
     input_rms_bits: AtomicU32,
     output_rms_bits: AtomicU32,
+    input_peak_bits: AtomicU32,
+    output_peak_bits: AtomicU32,
     input_overruns: AtomicU64,
     output_underruns: AtomicU64,
     output_dropped_samples: AtomicU64,
     output_buffer_samples: AtomicU64,
+    output_clock_ppm_bits: AtomicU32,
+    output_clock_target_samples: AtomicU64,
+    output_reserve_samples: AtomicU64,
+    output_resample_delay_encoded: AtomicU64,
+    output_callback_frames: AtomicU64,
+    output_ready: AtomicBool,
 }
 
 impl Telemetry {
     fn reset(&self) {
         self.chunks.store(0, Ordering::Relaxed);
         self.inference_us.store(0, Ordering::Relaxed);
+        self.processing_us.store(0, Ordering::Relaxed);
+        self.content_delay_encoded.store(0, Ordering::Relaxed);
         self.input_rms_bits.store(0, Ordering::Relaxed);
         self.output_rms_bits.store(0, Ordering::Relaxed);
+        self.input_peak_bits.store(0, Ordering::Relaxed);
+        self.output_peak_bits.store(0, Ordering::Relaxed);
         self.input_overruns.store(0, Ordering::Relaxed);
         self.output_underruns.store(0, Ordering::Relaxed);
         self.output_dropped_samples.store(0, Ordering::Relaxed);
         self.output_buffer_samples.store(0, Ordering::Relaxed);
+        self.output_clock_ppm_bits.store(0, Ordering::Relaxed);
+        self.output_clock_target_samples.store(0, Ordering::Relaxed);
+        self.output_reserve_samples.store(0, Ordering::Relaxed);
+        self.output_resample_delay_encoded
+            .store(0, Ordering::Relaxed);
+        self.output_callback_frames.store(0, Ordering::Relaxed);
+        self.output_ready.store(false, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> TelemetrySnapshot {
         TelemetrySnapshot {
             chunks: self.chunks.load(Ordering::Relaxed),
             inference_us: self.inference_us.load(Ordering::Relaxed),
+            processing_us: self.processing_us.load(Ordering::Relaxed),
+            content_delay_samples: self
+                .content_delay_encoded
+                .load(Ordering::Relaxed)
+                .checked_sub(1),
             input_rms: f32::from_bits(self.input_rms_bits.load(Ordering::Relaxed)),
             output_rms: f32::from_bits(self.output_rms_bits.load(Ordering::Relaxed)),
+            input_peak: f32::from_bits(self.input_peak_bits.load(Ordering::Relaxed)),
+            output_peak: f32::from_bits(self.output_peak_bits.load(Ordering::Relaxed)),
             input_overruns: self.input_overruns.load(Ordering::Relaxed),
             output_underruns: self.output_underruns.load(Ordering::Relaxed),
             output_dropped_samples: self.output_dropped_samples.load(Ordering::Relaxed),
             output_buffer_samples: self.output_buffer_samples.load(Ordering::Relaxed),
+            output_clock_correction_ppm: f32::from_bits(
+                self.output_clock_ppm_bits.load(Ordering::Relaxed),
+            ),
+            output_clock_target_samples: self.output_clock_target_samples.load(Ordering::Relaxed),
+            output_reserve_samples: self.output_reserve_samples.load(Ordering::Relaxed),
+            output_resample_delay_samples: self
+                .output_resample_delay_encoded
+                .load(Ordering::Relaxed)
+                .checked_sub(1),
         }
     }
 }
@@ -415,6 +526,7 @@ impl Telemetry {
 // on every push. Kept inline so the worker's command path stays allocation-free.
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    DeviceTest(DeviceTestConfig),
     Apply(RealtimeConfig),
     Stop,
     // (input_host, output_host): inputs are enumerated from the input host and
@@ -424,6 +536,7 @@ enum Command {
 }
 
 pub struct EngineController {
+    test_snapshot: Arc<Mutex<DeviceTestSnapshot>>,
     tx: SyncSender<Command>,
     status: Arc<Mutex<EngineStatusSnapshot>>,
     devices: Arc<Mutex<DeviceList>>,
@@ -431,29 +544,46 @@ pub struct EngineController {
     live: Arc<AtomicLiveParams>,
     passthrough: Arc<AtomicBool>,
     control: Option<JoinHandle<()>>,
+    reconfigure: Arc<ReconfigureMailbox>,
 }
 
 impl EngineController {
     pub fn new(initial_live: LiveParams) -> Self {
         let (tx, rx) = mpsc::sync_channel(COMMAND_CAPACITY);
+        let reconfigure = Arc::new(ReconfigureMailbox::default());
         let status = Arc::new(Mutex::new(EngineStatusSnapshot::default()));
         let devices = Arc::new(Mutex::new(DeviceList::default()));
         let telemetry = Arc::new(Telemetry::default());
         let live = Arc::new(AtomicLiveParams::new(initial_live));
         let passthrough = Arc::new(AtomicBool::new(false));
+        let test_snapshot = Arc::new(Mutex::new(DeviceTestSnapshot::default()));
         let control = {
             let status = Arc::clone(&status);
             let devices = Arc::clone(&devices);
             let telemetry = Arc::clone(&telemetry);
             let live = Arc::clone(&live);
             let passthrough = Arc::clone(&passthrough);
+            let test_snapshot = Arc::clone(&test_snapshot);
+            let reconfigure = Arc::clone(&reconfigure);
             thread::Builder::new()
                 .name("vc-app-control".to_string())
                 .stack_size(64 * 1024 * 1024)
-                .spawn(move || control_loop(rx, status, devices, telemetry, live, passthrough))
+                .spawn(move || {
+                    control_loop(
+                        rx,
+                        status,
+                        devices,
+                        telemetry,
+                        live,
+                        passthrough,
+                        test_snapshot,
+                        reconfigure,
+                    )
+                })
                 .expect("failed to spawn vc-app control thread")
         };
         Self {
+            test_snapshot,
             tx,
             status,
             devices,
@@ -461,15 +591,48 @@ impl EngineController {
             live,
             passthrough,
             control: Some(control),
+            reconfigure,
         }
     }
 
     pub fn apply_config(&self, config: RealtimeConfig) -> Result<()> {
         config.validate()?;
+        self.reconfigure.cancel();
         self.try_command(Command::Apply(config))
     }
 
+    /// Starts/reconfigures model-free diagnostics, replacing any prior session.
+    pub fn start_device_test(&self, config: DeviceTestConfig) -> Result<()> {
+        self.reconfigure.cancel();
+        self.try_command(Command::DeviceTest(config))
+    }
+
+    pub fn device_test_snapshot(&self) -> DeviceTestSnapshot {
+        self.test_snapshot
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    /// Change only input selection, retaining applied model/output settings.
+    pub fn change_input(&self, host: AudioHost, device: Option<String>) -> Result<u64> {
+        self.reconfigure.request(DeviceChange { host, device })
+    }
+
+    /// Change only output selection, retaining applied model/input settings.
+    /// Matching device rates reuse inference sessions; a rate change reloads
+    /// through the shared pipeline. Device opening happens on the control thread.
+    pub fn change_output(&self, host: AudioHost, device: Option<String>) -> Result<u64> {
+        self.reconfigure.request_output(host, device)
+    }
+
+    pub fn change_denoiser(&self, mode: DenoiserMode, model_dir: Option<PathBuf>) -> Result<u64> {
+        self.reconfigure
+            .request_denoiser(DenoiserChange { mode, model_dir })
+    }
+
     pub fn stop(&self) -> Result<()> {
+        self.reconfigure.cancel();
         self.try_command(Command::Stop)
     }
 
@@ -479,6 +642,12 @@ impl EngineController {
 
     pub fn set_live_params(&self, params: LiveParams) {
         self.live.store(params);
+    }
+
+    /// GUI method selection belongs to the reconfiguration control path. Other
+    /// live edits must not echo an unobserved/stale gate ACK back into the DSP.
+    pub fn set_live_controls(&self, params: LiveParams) {
+        self.live.store_controls(params);
     }
 
     pub fn set_passthrough(&self, enabled: bool) {
@@ -501,6 +670,7 @@ impl EngineController {
 
 impl Drop for EngineController {
     fn drop(&mut self) {
+        self.reconfigure.cancel();
         let _ = self.tx.send(Command::Shutdown);
         if let Some(control) = self.control.take() {
             let _ = control.join();
@@ -508,6 +678,8 @@ impl Drop for EngineController {
     }
 }
 
+// These are the controller's independent shared handles, never callback state.
+#[allow(clippy::too_many_arguments)]
 fn control_loop(
     rx: Receiver<Command>,
     status: Arc<Mutex<EngineStatusSnapshot>>,
@@ -515,11 +687,35 @@ fn control_loop(
     telemetry: Arc<Telemetry>,
     live: Arc<AtomicLiveParams>,
     passthrough: Arc<AtomicBool>,
+    test_snapshot: Arc<Mutex<DeviceTestSnapshot>>,
+    reconfigure: Arc<ReconfigureMailbox>,
 ) {
     let mut session: Option<RealtimeSession> = None;
+    let mut test_session: Option<DeviceTestSession> = None;
+    let mut session_revision = 0_u64;
+    let mut recovery: Option<(RealtimeConfig, Option<RetainedModel>)> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Command::DeviceTest(config)) => {
+                recovery = None;
+                drop(session.take());
+                drop(test_session.take());
+                telemetry.reset();
+                set_status(&status, EngineState::Stopped, "Stopped");
+                match DeviceTestSession::start(config, live.clone(), test_snapshot.clone()) {
+                    Ok(new_session) => test_session = Some(new_session),
+                    Err(error) => {
+                        *test_snapshot.lock().unwrap() = DeviceTestSnapshot {
+                            output_error: Some(format!("{error:#}")),
+                            ..Default::default()
+                        };
+                    }
+                }
+            }
             Ok(Command::Apply(config)) => {
+                recovery = None;
+                drop(test_session.take());
+                *test_snapshot.lock().unwrap() = DeviceTestSnapshot::default();
                 passthrough.store(config.passthrough, Ordering::Relaxed);
                 set_status(&status, EngineState::Stopping, "Stopping previous session");
                 drop(session.take());
@@ -533,8 +729,10 @@ fn control_loop(
                     &status,
                 ) {
                     Ok(new_session) => {
+                        session_revision += 1;
                         if let Ok(mut current) = status.lock() {
                             *current = new_session.status();
+                            current.session_revision = session_revision;
                         }
                         session = Some(new_session);
                     }
@@ -542,6 +740,9 @@ fn control_loop(
                 }
             }
             Ok(Command::Stop) => {
+                recovery = None;
+                drop(test_session.take());
+                *test_snapshot.lock().unwrap() = DeviceTestSnapshot::default();
                 set_status(&status, EngineState::Stopping, "Stopping");
                 drop(session.take());
                 set_status(&status, EngineState::Stopped, "Stopped");
@@ -555,15 +756,75 @@ fn control_loop(
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if session
+        if test_session.as_ref().is_some_and(DeviceTestSession::failed) {
+            drop(test_session.take());
+            let mut state = test_snapshot.lock().unwrap();
+            state.active = false;
+            state.output = TestOutput::Silent;
+            state.rms = 0.0;
+            state.peak = 0.0;
+            state.output_error.get_or_insert_with(|| {
+                "Audio device disconnected or test worker stopped. Retry the device test.".into()
+            });
+        }
+        reconfigure::apply_pending(
+            &reconfigure,
+            &mut session,
+            &mut recovery,
+            &telemetry,
+            &live,
+            &passthrough,
+            &status,
+            session_revision,
+        );
+        let mut audio_failure = None;
+        if let Some(session) = session.as_mut() {
+            for (message, stream) in [
+                ("Input audio stream stopped", &mut session.input_stream),
+                ("Output audio stream stopped", &mut session.output_stream),
+            ] {
+                if let Some(stream) = stream {
+                    if stream.report_errors() {
+                        audio_failure.get_or_insert(message);
+                    }
+                }
+            }
+        }
+        if let Some(message) = audio_failure {
+            if let Some(failed) = session.take() {
+                handle_audio_failure(failed, &mut recovery, &status, message);
+            }
+        } else if session
             .as_ref()
             .is_some_and(|s| !s.running.load(Ordering::Relaxed))
         {
+            // Carry the worker's real failure (e.g. a backend that cannot run the
+            // model) into the status detail, not just the generic message.
+            let detail = session.as_ref().and_then(|s| s.last_error());
             drop(session.take());
-            set_status(&status, EngineState::Error, "Realtime worker stopped");
+            set_error_message(&status, "Realtime worker stopped", detail);
         }
     }
     drop(session);
+}
+
+fn handle_audio_failure(
+    mut failed: RealtimeSession,
+    recovery: &mut Option<(RealtimeConfig, Option<RetainedModel>)>,
+    status: &Mutex<EngineStatusSnapshot>,
+    message: &str,
+) {
+    let detail = failed.last_error();
+    // Either endpoint can disappear while inference is healthy. Join before
+    // retaining its model, just as for an explicit device switch. An inference
+    // failure must still release its unusable model instead of offering reuse.
+    *recovery = if failed.running.load(Ordering::Relaxed) {
+        Some((failed.config.clone(), failed.suspend()))
+    } else {
+        None
+    };
+    set_error_message(status, message, detail);
+    status.lock().unwrap().input_recoverable = recovery.is_some();
 }
 
 fn set_status(
@@ -576,20 +837,53 @@ fn set_status(
         status.message = message.into();
         status.detail = None;
         if state != EngineState::Running {
+            status.input_format.clear();
+            status.output_format.clear();
             status.input_device.clear();
             status.output_device.clear();
             status.input_sample_rate = 0;
             status.output_sample_rate = 0;
             status.passthrough_live_switchable = false;
         }
+        if matches!(state, EngineState::Stopped | EngineState::Stopping) {
+            status.input_recoverable = false;
+            status.reconfiguration_error = None;
+            status.applied_runtime = None;
+        }
+    }
+}
+
+/// Set an error status with an explicit message and optional detail (e.g. the
+/// worker's captured failure). Mirrors `set_error` but for a message that is not
+/// itself an `anyhow::Error`.
+fn set_error_message(
+    status: &Mutex<EngineStatusSnapshot>,
+    message: impl Into<String>,
+    detail: Option<String>,
+) {
+    if let Ok(mut status) = status.lock() {
+        status.state = EngineState::Error;
+        status.input_recoverable = false;
+        status.message = message.into();
+        status.detail = detail;
+        status.input_format.clear();
+        status.output_format.clear();
+        status.input_device.clear();
+        status.output_device.clear();
+        status.input_sample_rate = 0;
+        status.output_sample_rate = 0;
+        status.passthrough_live_switchable = false;
     }
 }
 
 fn set_error(status: &Mutex<EngineStatusSnapshot>, error: &anyhow::Error) {
     if let Ok(mut status) = status.lock() {
         status.state = EngineState::Error;
+        status.input_recoverable = false;
         status.message = error.to_string();
         status.detail = Some(format!("{error:#}"));
+        status.input_format.clear();
+        status.output_format.clear();
         status.input_device.clear();
         status.output_device.clear();
         status.input_sample_rate = 0;
@@ -658,6 +952,9 @@ struct PassthroughProcessor {
     gtcrn_backend: vc_core::denoise::GtcrnBackend,
     denoiser: PassthroughDenoiser,
     resampler: dsp::StreamingResampleMono,
+    adaptive_enabled: bool,
+    adaptive_resampler: Option<dsp::AdaptiveOutputResampler>,
+    correction_ppm: f64,
     input_scratch: Vec<f32>,
 }
 
@@ -681,6 +978,9 @@ impl PassthroughProcessor {
             gtcrn_backend,
             denoiser: PassthroughDenoiser::Off,
             resampler: dsp::StreamingResampleMono::new(input_rate as usize, output_rate as usize)?,
+            adaptive_enabled: false,
+            adaptive_resampler: None,
+            correction_ppm: 0.0,
             input_scratch: Vec::new(),
         };
         processor.reset(live)?;
@@ -688,8 +988,14 @@ impl PassthroughProcessor {
     }
 
     fn reset(&mut self, live: &LiveParams) -> Result<()> {
+        self.adaptive_resampler = None;
         self.resampler =
             dsp::StreamingResampleMono::new(self.input_rate as usize, self.output_rate as usize)?;
+        #[cfg(feature = "gtcrn")]
+        if let PassthroughDenoiser::Gtcrn(denoiser) = &mut self.denoiser {
+            denoiser.reset()?;
+            return Ok(());
+        }
         self.denoiser = match self.mode {
             DenoiserMode::Rnnoise => {
                 #[cfg(feature = "rnnoise")]
@@ -728,9 +1034,13 @@ impl PassthroughProcessor {
         Ok(())
     }
 
+    fn enable_adaptive_output(&mut self) {
+        self.adaptive_enabled = true;
+    }
+
     fn update_live_denoiser(&mut self, live: &LiveParams) {
-        // Stateful denoisers are static load-time choices; a live gate toggle must
-        // never tear them down.
+        // Stateful denoisers change through the prepared-pair control path;
+        // ordinary live gate updates must never tear them down.
         if self.mode == DenoiserMode::Rnnoise || self.mode == DenoiserMode::Gtcrn {
             return;
         }
@@ -758,6 +1068,7 @@ impl PassthroughProcessor {
         live: &LiveParams,
         prepared: &mut Vec<f32>,
     ) -> Result<ChunkStats> {
+        let started = Instant::now();
         self.update_live_denoiser(live);
         self.input_scratch.clear();
         self.input_scratch.extend(
@@ -779,18 +1090,35 @@ impl PassthroughProcessor {
         }
         let input_rms = dsp::rms(&self.input_scratch);
         prepared.clear();
-        self.resampler.process_into(&self.input_scratch, prepared)?;
-        let output_gain = live.output_gain.max(0.0);
-        if (output_gain - 1.0).abs() > f32::EPSILON {
-            for sample in prepared.iter_mut() {
-                *sample = (*sample * output_gain).clamp(-1.0, 1.0);
+        if self.adaptive_enabled {
+            if self.adaptive_resampler.is_none() {
+                self.adaptive_resampler = Some(dsp::AdaptiveOutputResampler::new(
+                    self.input_rate as usize,
+                    self.output_rate as usize,
+                    audio.len(),
+                )?);
             }
+            let resampler = self.adaptive_resampler.as_mut().expect("initialized above");
+            resampler.set_correction_ppm(self.correction_ppm)?;
+            resampler.process_into(&self.input_scratch, prepared)?;
+        } else {
+            self.resampler.process_into(&self.input_scratch, prepared)?;
         }
+        let output_gain = live.output_gain.max(0.0);
+        // Resampling can overshoot even with bounded input. Unity output gain
+        // must use the same clipping policy as every other gain setting.
+        let output_rms = dsp::apply_gain_and_rms(prepared, output_gain);
         Ok(ChunkStats {
             silent: false,
             inference_time: Duration::ZERO,
+            embedder_time: Duration::ZERO,
+            pitch_time: Duration::ZERO,
+            rvc_time: Duration::ZERO,
+            smoothing_time: Duration::ZERO,
+            processing_time: started.elapsed(),
+            content_delay_samples: None,
             input_rms,
-            output_rms: dsp::rms(prepared),
+            output_rms,
             model_output_samples: prepared.len(),
         })
     }
@@ -810,6 +1138,61 @@ enum RuntimeModel {
 }
 
 impl RuntimeModel {
+    fn reset(&mut self, live: &LiveParams) -> Result<()> {
+        match self {
+            Self::PassthroughOnly(passthrough) => {
+                passthrough.correction_ppm = 0.0;
+                passthrough.reset(live)?;
+            }
+            Self::Switchable {
+                passthrough, rvc, ..
+            } => {
+                passthrough.correction_ppm = 0.0;
+                passthrough.reset(live)?;
+                rvc.model_mut().reset_streaming_state()?;
+                rvc.reset_streaming_state();
+                rvc.set_output_clock_correction(0.0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn output_resample_delay_samples(&self, passthrough_requested: bool) -> Option<usize> {
+        match self {
+            Self::PassthroughOnly(passthrough) => passthrough
+                .adaptive_resampler
+                .as_ref()
+                .map(dsp::AdaptiveOutputResampler::delay_samples),
+            Self::Switchable {
+                passthrough, rvc, ..
+            } => {
+                if passthrough_requested {
+                    passthrough
+                        .adaptive_resampler
+                        .as_ref()
+                        .map(dsp::AdaptiveOutputResampler::delay_samples)
+                } else {
+                    rvc.output_resample_delay_samples()
+                }
+            }
+        }
+    }
+    fn set_clock_correction(&mut self, ppm: f64, passthrough_requested: bool) -> Result<()> {
+        match self {
+            Self::PassthroughOnly(passthrough) => passthrough.correction_ppm = ppm,
+            Self::Switchable {
+                passthrough, rvc, ..
+            } => {
+                if passthrough_requested {
+                    passthrough.correction_ppm = ppm;
+                } else {
+                    rvc.set_output_clock_correction(ppm)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn process_chunk(
         &mut self,
         audio: &[f32],
@@ -843,7 +1226,7 @@ impl RuntimeModel {
                 // Write the converted chunk straight into the worker-owned
                 // `prepared` buffer (reused across chunks) instead of moving a
                 // freshly allocated Vec out of the converter.
-                rvc.process_chunk(audio, sample_rate, None, prepared)
+                rvc.process_chunk(audio, sample_rate, prepared)
             }
         }
     }
@@ -907,9 +1290,15 @@ fn accumulate_input_chunk(
 }
 
 struct RealtimeSession {
+    config: RealtimeConfig,
+    telemetry: Arc<Telemetry>,
     running: Arc<AtomicBool>,
+    // The error that stopped the inference worker, if any. The worker writes it
+    // before clearing `running`; the controller surfaces it in the engine status
+    // instead of the bare "Realtime worker stopped" message.
+    last_error: Arc<Mutex<Option<String>>>,
     wake: Arc<WorkerWake>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<RuntimeModel>>,
     input_stream: Option<AudioStream>,
     output_stream: Option<AudioStream>,
     status: EngineStatusSnapshot,
@@ -949,10 +1338,347 @@ impl RealtimeSession {
             config.output_device.as_deref(),
             config.wasapi_buffer_ms,
         )?;
+        Self::start_opened(
+            config,
+            audio,
+            telemetry,
+            live,
+            passthrough_live,
+            status,
+            &mut None,
+            None,
+        )
+    }
+
+    // Keep the applied config, opened endpoints and transferable model explicit:
+    // a restart must not accidentally read the GUI's unrelated staged settings.
+    #[allow(clippy::too_many_arguments)]
+    fn start_opened(
+        mut config: RealtimeConfig,
+        audio: RealtimeAudio,
+        telemetry: Arc<Telemetry>,
+        live: Arc<AtomicLiveParams>,
+        passthrough_live: Arc<AtomicBool>,
+        status: &Arc<Mutex<EngineStatusSnapshot>>,
+        retained: &mut Option<RetainedModel>,
+        ticket: Option<(&ReconfigureMailbox, u64)>,
+    ) -> Result<Self> {
+        let applied_runtime = AppliedRuntimeConfig::from_config(&config);
         let input_rate = audio.input_sample_rate();
         let output_rate = audio.output_sample_rate();
-        let input_chunk = dsp::chunk_samples_for_rate(input_rate, config.chunk_ms);
-        let output_chunk = dsp::chunk_samples_for_rate(output_rate, config.chunk_ms);
+        let (input_chunk, output_chunk) = config.chunk_samples(input_rate, output_rate)?;
+        let debug_input = Arc::new(Mutex::new(Vec::new()));
+        let debug_output = Arc::new(Mutex::new(Vec::new()));
+        let passthrough_live_switchable = config.has_complete_model_set();
+        let output_capacity = output_chunk * OUTPUT_QUEUE_CHUNKS;
+        let running = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(WorkerWake::default());
+        // Build the device streams before spawning the inference worker: a
+        // stream failure then returns without ever starting (and stopping) the
+        // worker and its model/CUDA context. The streams stay paused until
+        // play(), so the worker can attach afterwards.
+        let (input_stream, output_stream, mut input_consumer, mut output_producer) = build_streams(
+            &audio,
+            input_chunk * INPUT_QUEUE_CHUNKS,
+            output_capacity,
+            &running,
+            &wake,
+            &telemetry,
+        )?;
+        let clock_ppm = retained
+            .as_ref()
+            .filter(|old| old.matches(input_rate, output_rate, input_chunk))
+            .map_or(0.0, |old| old.clock_ppm);
+        let mut model = reconfigure::reuse_or_load(
+            retained,
+            input_rate,
+            output_rate,
+            input_chunk,
+            &live.load(),
+            || {
+                Self::load_model(
+                    &config,
+                    input_rate,
+                    output_rate,
+                    input_chunk,
+                    output_chunk,
+                    &live,
+                    status,
+                )
+            },
+        )?;
+        model.set_clock_correction(clock_ppm, passthrough_live.load(Ordering::Relaxed))?;
+        let last_error = Arc::new(Mutex::new(None));
+        let worker_last_error = Arc::clone(&last_error);
+        let worker_running = Arc::clone(&running);
+        let worker_wake = Arc::clone(&wake);
+        let worker_telemetry = Arc::clone(&telemetry);
+        let worker_debug_input = Arc::clone(&debug_input);
+        let worker_debug_output = Arc::clone(&debug_output);
+        let capture_input = config.debug_input_wav.is_some();
+        let capture_output = config.debug_output_wav.is_some();
+        let mut worker = Some(
+            thread::Builder::new()
+                .name("vc-app-inference".to_string())
+                .spawn(move || {
+                    // Register before the first park so the input callback's
+                    // wake() can reach this thread. A wake() that races ahead of
+                    // registration is recovered by the self-wake below plus the
+                    // park timeout; the ring is the source of truth either way.
+                    worker_wake.register_current();
+                    worker_wake.wake();
+                    if let Err(err) = set_current_thread_priority(ThreadPriority::Max) {
+                        tracing::warn!("failed to set inference worker thread priority: {err}");
+                    }
+                    let mut model = model;
+                    let mut input_acc = Vec::<f32>::with_capacity(input_chunk * 2);
+                    let mut prepared = Vec::<f32>::with_capacity(output_chunk * 2);
+                    let mut clock = crate::clock_drift::ClockDriftController::new(output_rate);
+                    clock.seed(clock_ppm);
+                    let hop_seconds = input_chunk as f64 / input_rate as f64;
+                    let mut previous_faults = (0, 0, 0);
+                    let mut previous_route = None;
+                    let mut previous_overload = false;
+                    let mut primed = false;
+                    while worker_running.load(Ordering::SeqCst) {
+                        if !accumulate_input_chunk(&mut input_consumer, &mut input_acc, input_chunk)
+                        {
+                            // Re-check the stop flag before parking so a stop
+                            // requested between the loop head and here exits
+                            // without waiting for the timeout or a final wake().
+                            if !worker_running.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            // Wait for the input callback's wake() (sent after it
+                            // queues samples) or the safety timeout. Replaces the
+                            // fixed 2 ms poll: no wasted tail latency when input
+                            // arrives, no idle spin when the input stream stops.
+                            thread::park_timeout(Duration::from_millis(100));
+                            continue;
+                        }
+                        if capture_input {
+                            if let Ok(mut samples) = worker_debug_input.lock() {
+                                samples.extend_from_slice(&input_acc[..input_chunk]);
+                            }
+                        }
+                        let process_start = Instant::now();
+                        let live_params = live.load();
+                        let passthrough_requested = passthrough_live.load(Ordering::Relaxed);
+                        let faults = (
+                            worker_telemetry.input_overruns.load(Ordering::Relaxed),
+                            worker_telemetry.output_underruns.load(Ordering::Relaxed),
+                            worker_telemetry
+                                .output_dropped_samples
+                                .load(Ordering::Relaxed),
+                        );
+                        if previous_route != Some(passthrough_requested) {
+                            clock.rebase();
+                            previous_route = Some(passthrough_requested);
+                        }
+                        let ppm = clock.update(
+                            output_capacity - output_producer.slots(),
+                            hop_seconds,
+                            primed
+                                && faults == previous_faults
+                                && !previous_overload
+                                && input_consumer.slots() < input_chunk,
+                        );
+                        previous_faults = faults;
+                        // Meter on the worker, using the same gain snapshot as
+                        // conversion. Never clip the input measurement: the GUI
+                        // must still warn when denoising hides an overloaded mic.
+                        let input_peak = sample_peak(&input_acc[..input_chunk])
+                            * live_params.input_gain.max(0.0);
+                        let stats = model
+                            .set_clock_correction(ppm, passthrough_requested)
+                            .and_then(|()| {
+                                model.process_chunk(
+                                    &input_acc[..input_chunk],
+                                    input_rate,
+                                    &live_params,
+                                    passthrough_requested,
+                                    &mut prepared,
+                                )
+                            });
+                        let processing_time = process_start.elapsed();
+                        previous_overload = processing_time.as_secs_f64() >= hop_seconds;
+                        input_acc.clear();
+                        let stats = match stats {
+                            Ok(stats) => stats,
+                            Err(err) => {
+                                // Surface the real cause: a backend that cannot run
+                                // the model (e.g. DirectML rejecting a ConvTranspose
+                                // node) otherwise only showed "Realtime worker
+                                // stopped". Log it and stash it for the status.
+                                tracing::error!("realtime inference worker stopped: {err:#}");
+                                if let Ok(mut slot) = worker_last_error.lock() {
+                                    *slot = Some(format!("{err:#}"));
+                                }
+                                worker_running.store(false, Ordering::SeqCst);
+                                break;
+                            }
+                        };
+                        worker_telemetry.chunks.fetch_add(1, Ordering::Relaxed);
+                        worker_telemetry.output_resample_delay_encoded.store(
+                            model
+                                .output_resample_delay_samples(passthrough_requested)
+                                .map_or(0, |samples| samples as u64 + 1),
+                            Ordering::Relaxed,
+                        );
+                        worker_telemetry
+                            .inference_us
+                            .store(stats.inference_time.as_micros() as u64, Ordering::Relaxed);
+                        worker_telemetry
+                            .processing_us
+                            .store(processing_time.as_micros() as u64, Ordering::Relaxed);
+                        worker_telemetry.content_delay_encoded.store(
+                            stats
+                                .content_delay_samples
+                                .map_or(0, |samples| (samples as u64).saturating_add(1)),
+                            Ordering::Relaxed,
+                        );
+                        worker_telemetry
+                            .input_rms_bits
+                            .store(stats.input_rms.to_bits(), Ordering::Relaxed);
+                        worker_telemetry
+                            .output_rms_bits
+                            .store(stats.output_rms.to_bits(), Ordering::Relaxed);
+                        worker_telemetry
+                            .input_peak_bits
+                            .store(input_peak.to_bits(), Ordering::Relaxed);
+                        worker_telemetry
+                            .output_peak_bits
+                            .store(sample_peak(&prepared).to_bits(), Ordering::Relaxed);
+                        if capture_output {
+                            if let Ok(mut samples) = worker_debug_output.lock() {
+                                samples.extend_from_slice(&prepared);
+                            }
+                        }
+                        if !primed {
+                            let reserve = crate::clock_drift::startup_reserve(
+                                output_rate,
+                                worker_telemetry
+                                    .output_callback_frames
+                                    .load(Ordering::Relaxed)
+                                    as usize,
+                                output_chunk,
+                            );
+                            for _ in 0..reserve {
+                                let _ = output_producer.push(0.0);
+                            }
+                            worker_telemetry
+                                .output_reserve_samples
+                                .store(reserve as u64, Ordering::Relaxed);
+                            primed = true;
+                        }
+                        // Input silence can precede voiced output tails.
+                        // Moreover, omitting even truly quiet hops would fool
+                        // the clock servo. Queue the entire output timeline.
+                        queue_output(&mut output_producer, &prepared, &worker_telemetry);
+                        worker_telemetry.output_ready.store(true, Ordering::Release);
+                        worker_telemetry
+                            .output_clock_ppm_bits
+                            .store((ppm as f32).to_bits(), Ordering::Relaxed);
+                        worker_telemetry
+                            .output_clock_target_samples
+                            .store(clock.target_samples() as u64, Ordering::Relaxed);
+                        worker_telemetry.output_buffer_samples.store(
+                            (output_capacity - output_producer.slots()) as u64,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    model
+                })?,
+        );
+
+        if ticket.is_some_and(|(mailbox, revision)| !mailbox.is_current(revision)) {
+            drop(input_stream);
+            drop(output_stream);
+            *retained =
+                stop_startup_worker(&running, &wake, &mut worker).map(|model| RetainedModel {
+                    model,
+                    input_rate,
+                    output_rate,
+                    input_chunk,
+                    clock_ppm,
+                });
+            bail!("Input change was superseded");
+        }
+        #[cfg(test)]
+        let fail_play = FAIL_NEXT_PLAY.with(|fail| fail.replace(false));
+        #[cfg(not(test))]
+        let fail_play = false;
+        let play_result = if fail_play {
+            Err(anyhow!("injected stream playback failure"))
+        } else {
+            output_stream.play().and_then(|_| input_stream.play())
+        };
+        if let Err(err) = play_result {
+            drop(input_stream);
+            drop(output_stream);
+            *retained =
+                stop_startup_worker(&running, &wake, &mut worker).map(|model| RetainedModel {
+                    model,
+                    input_rate,
+                    output_rate,
+                    input_chunk,
+                    clock_ppm,
+                });
+            return Err(err);
+        }
+
+        config.input_device = Some(audio.input_name().to_string());
+        config.output_device = Some(audio.output_name().to_string());
+        Ok(Self {
+            config: config.clone(),
+            telemetry,
+            running,
+            last_error,
+            wake,
+            worker: worker.take(),
+            input_stream: Some(input_stream),
+            output_stream: Some(output_stream),
+            status: EngineStatusSnapshot {
+                session_revision: 0,
+                reconfiguration_revision: 0,
+                reconfiguration_error: None,
+                input_recoverable: true,
+                applied_runtime: Some(applied_runtime),
+                state: EngineState::Running,
+                message: format!(
+                    "Running (in: {} / out: {})",
+                    audio.input_host_label(),
+                    audio.output_host_label()
+                ),
+                detail: None,
+                input_device: audio.input_name().to_string(),
+                output_device: audio.output_name().to_string(),
+                input_sample_rate: input_rate,
+                output_sample_rate: output_rate,
+                input_format: audio.input_format(),
+                output_format: audio.output_format(),
+                passthrough_live_switchable,
+            },
+            debug_input_wav: config.debug_input_wav,
+            debug_output_wav: config.debug_output_wav,
+            debug_input,
+            debug_output,
+            input_rate,
+            output_rate,
+        })
+    }
+
+    fn load_model(
+        config: &RealtimeConfig,
+        input_rate: u32,
+        output_rate: u32,
+        input_chunk: usize,
+        output_chunk: usize,
+        live: &AtomicLiveParams,
+        status: &Arc<Mutex<EngineStatusSnapshot>>,
+    ) -> Result<RuntimeModel> {
+        #[cfg(test)]
+        MODEL_LOADS.with(|count| count.set(count.get() + 1));
         let current_live = live.load();
         #[cfg(feature = "gtcrn")]
         let gtcrn_backend = vc_core::denoise::GtcrnBackend::for_provider(
@@ -960,9 +1686,7 @@ impl RealtimeSession {
             config.gpu_priority,
             config.gpu_device_id,
         );
-        let debug_input = Arc::new(Mutex::new(Vec::new()));
-        let debug_output = Arc::new(Mutex::new(Vec::new()));
-        let passthrough_processor = PassthroughProcessor::new(
+        let mut passthrough_processor = PassthroughProcessor::new(
             config.denoiser_mode,
             config.noise_gate_shaping,
             input_rate,
@@ -972,8 +1696,8 @@ impl RealtimeSession {
             gtcrn_backend,
             &current_live,
         )?;
-        let passthrough_live_switchable = config.has_complete_model_set();
-        let model = if passthrough_live_switchable {
+        passthrough_processor.enable_adaptive_output();
+        let model = if config.has_complete_model_set() {
             let report_progress = |progress| {
                 set_status(
                     status,
@@ -1021,7 +1745,7 @@ impl RealtimeSession {
             };
             RuntimeModel::Switchable {
                 passthrough: passthrough_processor,
-                rvc: ChunkConverter::new(
+                rvc: ChunkConverter::new_adaptive(
                     pipeline,
                     ChunkOutputConfig {
                         kind: config.smoother.kind(),
@@ -1037,151 +1761,38 @@ impl RealtimeSession {
         } else {
             RuntimeModel::PassthroughOnly(passthrough_processor)
         };
+        Ok(model)
+    }
 
-        let output_capacity = output_chunk * OUTPUT_QUEUE_CHUNKS;
-        let running = Arc::new(AtomicBool::new(true));
-        let wake = Arc::new(WorkerWake::default());
-        // Build the device streams before spawning the inference worker: a
-        // stream failure then returns without ever starting (and stopping) the
-        // worker and its model/CUDA context. The streams stay paused until
-        // play(), so the worker can attach afterwards.
-        let (input_stream, output_stream, mut input_consumer, mut output_producer) = build_streams(
-            &audio,
-            input_chunk * INPUT_QUEUE_CHUNKS,
-            output_capacity,
-            &running,
-            &wake,
-            &telemetry,
-        )?;
-        let worker_running = Arc::clone(&running);
-        let worker_wake = Arc::clone(&wake);
-        let worker_telemetry = Arc::clone(&telemetry);
-        let worker_debug_input = Arc::clone(&debug_input);
-        let worker_debug_output = Arc::clone(&debug_output);
-        let capture_input = config.debug_input_wav.is_some();
-        let capture_output = config.debug_output_wav.is_some();
-        let mut worker = Some(
-            thread::Builder::new()
-                .name("vc-app-inference".to_string())
-                .spawn(move || {
-                    // Register before the first park so the input callback's
-                    // wake() can reach this thread. A wake() that races ahead of
-                    // registration is recovered by the self-wake below plus the
-                    // park timeout; the ring is the source of truth either way.
-                    worker_wake.register_current();
-                    worker_wake.wake();
-                    if let Err(err) = set_current_thread_priority(ThreadPriority::Max) {
-                        tracing::warn!("failed to set inference worker thread priority: {err}");
-                    }
-                    let mut model = model;
-                    let mut input_acc = Vec::<f32>::with_capacity(input_chunk * 2);
-                    let mut prepared = Vec::<f32>::with_capacity(output_chunk * 2);
-                    while worker_running.load(Ordering::SeqCst) {
-                        if !accumulate_input_chunk(&mut input_consumer, &mut input_acc, input_chunk)
-                        {
-                            // Re-check the stop flag before parking so a stop
-                            // requested between the loop head and here exits
-                            // without waiting for the timeout or a final wake().
-                            if !worker_running.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            // Wait for the input callback's wake() (sent after it
-                            // queues samples) or the safety timeout. Replaces the
-                            // fixed 2 ms poll: no wasted tail latency when input
-                            // arrives, no idle spin when the input stream stops.
-                            thread::park_timeout(Duration::from_millis(100));
-                            continue;
-                        }
-                        if capture_input {
-                            if let Ok(mut samples) = worker_debug_input.lock() {
-                                samples.extend_from_slice(&input_acc[..input_chunk]);
-                            }
-                        }
-                        let stats = model.process_chunk(
-                            &input_acc[..input_chunk],
-                            input_rate,
-                            &live.load(),
-                            passthrough_live.load(Ordering::Relaxed),
-                            &mut prepared,
-                        );
-                        input_acc.clear();
-                        let Ok(stats) = stats else {
-                            worker_running.store(false, Ordering::SeqCst);
-                            break;
-                        };
-                        worker_telemetry.chunks.fetch_add(1, Ordering::Relaxed);
-                        worker_telemetry
-                            .inference_us
-                            .store(stats.inference_time.as_micros() as u64, Ordering::Relaxed);
-                        worker_telemetry
-                            .input_rms_bits
-                            .store(stats.input_rms.to_bits(), Ordering::Relaxed);
-                        worker_telemetry
-                            .output_rms_bits
-                            .store(stats.output_rms.to_bits(), Ordering::Relaxed);
-                        let output_silent = stats.silent;
-                        if capture_output {
-                            if let Ok(mut samples) = worker_debug_output.lock() {
-                                samples.extend_from_slice(&prepared);
-                            }
-                        }
-                        let should_queue = !output_silent
-                            || should_queue_silent_output(
-                                output_capacity - output_producer.slots(),
-                                output_chunk,
-                            );
-                        if should_queue {
-                            let (_, remainder) = output_producer.push_partial_slice(&prepared);
-                            worker_telemetry
-                                .output_dropped_samples
-                                .fetch_add(remainder.len() as u64, Ordering::Relaxed);
-                        }
-                        worker_telemetry.output_buffer_samples.store(
-                            (output_capacity - output_producer.slots()) as u64,
-                            Ordering::Relaxed,
-                        );
-                    }
-                })?,
-        );
-
-        if let Err(err) = output_stream.play().and_then(|_| input_stream.play()) {
-            drop(input_stream);
-            drop(output_stream);
-            stop_startup_worker(&running, &wake, &mut worker);
-            return Err(err);
-        }
-
-        Ok(Self {
-            running,
-            wake,
-            worker: worker.take(),
-            input_stream: Some(input_stream),
-            output_stream: Some(output_stream),
-            status: EngineStatusSnapshot {
-                state: EngineState::Running,
-                message: format!(
-                    "Running (in: {} / out: {})",
-                    audio.input_host_label(),
-                    audio.output_host_label()
-                ),
-                detail: None,
-                input_device: audio.input_name().to_string(),
-                output_device: audio.output_name().to_string(),
-                input_sample_rate: input_rate,
-                output_sample_rate: output_rate,
-                passthrough_live_switchable,
-            },
-            debug_input_wav: config.debug_input_wav,
-            debug_output_wav: config.debug_output_wav,
-            debug_input,
-            debug_output,
-            input_rate,
-            output_rate,
+    // Join before handing inference sessions to another worker. New rings and
+    // clock servo discard device-timeline state without touching callbacks.
+    fn suspend(&mut self) -> Option<RetainedModel> {
+        self.running.store(false, Ordering::SeqCst);
+        self.wake.wake();
+        drop(self.input_stream.take());
+        drop(self.output_stream.take());
+        self.worker.take()?.join().ok().map(|model| RetainedModel {
+            model,
+            input_rate: self.input_rate,
+            output_rate: self.output_rate,
+            input_chunk: self
+                .config
+                .chunk_samples(self.input_rate, self.output_rate)
+                .expect("active timing")
+                .0,
+            clock_ppm: f64::from(f32::from_bits(
+                self.telemetry.output_clock_ppm_bits.load(Ordering::Relaxed),
+            )),
         })
     }
 
     fn status(&self) -> EngineStatusSnapshot {
         self.status.clone()
+    }
+
+    /// The error that stopped the worker, if it stopped because of one.
+    fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|slot| slot.clone())
     }
 }
 
@@ -1209,11 +1820,11 @@ impl Drop for RealtimeSession {
     }
 }
 
-fn should_queue_silent_output(buffered: usize, output_chunk: usize) -> bool {
-    // Keep at most one generated-silence chunk queued. Filling the output ring
-    // during quiet periods delays or drops the first converted speech when
-    // input resumes.
-    buffered <= output_chunk
+fn queue_output(producer: &mut rtrb::Producer<f32>, prepared: &[f32], telemetry: &Telemetry) {
+    let (_, remainder) = producer.push_partial_slice(prepared);
+    telemetry
+        .output_dropped_samples
+        .fetch_add(remainder.len() as u64, Ordering::Relaxed);
 }
 
 /// Streams plus the worker-side ring-buffer ends created in the same attempt.
@@ -1258,7 +1869,14 @@ fn build_streams(
     let output_running = Arc::clone(running);
     let output_telemetry = Arc::clone(telemetry);
     let output_stream = audio.build_output_stream(move |out| {
+        output_telemetry
+            .output_callback_frames
+            .fetch_max(out.len() as u64, Ordering::Relaxed);
         if !output_running.load(Ordering::Relaxed) {
+            out.fill(0.0);
+            return;
+        }
+        if !output_telemetry.output_ready.load(Ordering::Acquire) {
             out.fill(0.0);
             return;
         }
@@ -1276,20 +1894,18 @@ fn build_streams(
     Ok((input_stream, output_stream, input_consumer, output_producer))
 }
 
-fn stop_startup_worker(
+fn stop_startup_worker<T>(
     running: &AtomicBool,
     wake: &WorkerWake,
-    worker: &mut Option<JoinHandle<()>>,
-) {
+    worker: &mut Option<JoinHandle<T>>,
+) -> Option<T> {
     // Stream playback can still fail after the inference worker starts. Always
     // stop and join it before returning so failed Apply attempts cannot leave a
     // model/CUDA context alive behind the next session. Wake it first: with no
     // playing input stream it may already be parked waiting for input.
     running.store(false, Ordering::SeqCst);
     wake.wake();
-    if let Some(worker) = worker.take() {
-        let _ = worker.join();
-    }
+    worker.take().and_then(|worker| worker.join().ok())
 }
 
 /// Write mono `f32` samples to a 16-bit PCM WAV file. Shared by the realtime
@@ -1312,8 +1928,56 @@ pub fn write_wav_mono(path: &Path, samples: &[f32], sample_rate: u32) -> Result<
     Ok(())
 }
 
+// Allocation-free scan of worker-owned buffers; audio samples are unchanged.
+fn sample_peak(samples: &[f32]) -> f32 {
+    samples
+        .iter()
+        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn peak_meter_detects_short_overloads_and_resets() {
+        let mut samples = [0.0; 100];
+        samples[42] = -1.2;
+        assert!(dsp::rms(&samples) < 0.2);
+        assert_eq!(sample_peak(&samples), 1.2);
+        assert_eq!(sample_peak(&[]), 0.0);
+        let telemetry = Telemetry::default();
+        telemetry
+            .input_peak_bits
+            .store(sample_peak(&samples).to_bits(), Ordering::Relaxed);
+        telemetry
+            .output_peak_bits
+            .store(0.75_f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(telemetry.snapshot().input_peak, 1.2);
+        assert_eq!(telemetry.snapshot().output_peak, 0.75);
+        telemetry.reset();
+        assert_eq!(telemetry.snapshot().input_peak, 0.0);
+        assert_eq!(telemetry.snapshot().output_peak, 0.0);
+    }
+    #[test]
+    fn telemetry_distinguishes_unknown_and_zero_content_delay_and_resets() {
+        let telemetry = super::Telemetry::default();
+        assert_eq!(telemetry.snapshot().content_delay_samples, None);
+        telemetry
+            .content_delay_encoded
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(telemetry.snapshot().content_delay_samples, Some(0));
+        telemetry
+            .content_delay_encoded
+            .store(5377, std::sync::atomic::Ordering::Relaxed);
+        telemetry
+            .processing_us
+            .store(12345, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(telemetry.snapshot().content_delay_samples, Some(5376));
+        assert_eq!(telemetry.snapshot().processing_us, 12345);
+        telemetry.reset();
+        assert_eq!(telemetry.snapshot().content_delay_samples, None);
+        assert_eq!(telemetry.snapshot().processing_us, 0);
+    }
+
     use super::*;
 
     #[test]
@@ -1325,7 +1989,6 @@ mod tests {
             output_gain: 2.0,
             noise_gate_enabled: true,
             noise_gate_threshold: 0.025,
-            auto_predict_f0: true,
         };
         let atomic = AtomicLiveParams::new(params);
         let out = atomic.load();
@@ -1335,7 +1998,26 @@ mod tests {
         assert_eq!(out.output_gain, params.output_gain);
         assert_eq!(out.noise_gate_enabled, params.noise_gate_enabled);
         assert_eq!(out.noise_gate_threshold, params.noise_gate_threshold);
-        assert_eq!(out.auto_predict_f0, params.auto_predict_f0);
+    }
+
+    #[test]
+    fn gui_live_controls_cannot_overwrite_an_unobserved_gate_success() {
+        let live = AtomicLiveParams::new(LiveParams::default());
+        // Control has accepted Off -> Gate, but GUI still has its old Off state.
+        live.noise_gate_enabled.store(true, Ordering::Relaxed);
+        live.store_controls(LiveParams {
+            input_gain: 2.0,
+            pitch_shift: 3.0,
+            noise_gate_enabled: false,
+            ..Default::default()
+        });
+        let current = live.load();
+        assert!(current.noise_gate_enabled);
+        assert_eq!(current.input_gain, 2.0);
+        assert_eq!(current.pitch_shift, 3.0);
+        // The full-snapshot API remains compatible for non-GUI callers.
+        live.store(LiveParams::default());
+        assert!(!live.load().noise_gate_enabled);
     }
 
     #[test]
@@ -1347,6 +2029,41 @@ mod tests {
         }
         .validate()
         .is_ok());
+    }
+
+    #[test]
+    fn rvc_chunk_timing_is_validated_for_live_switching_and_device_rates() {
+        let mut config = RealtimeConfig {
+            model: Some(PathBuf::from("rvc.onnx")),
+            embedder: Some(PathBuf::from("embedder.onnx")),
+            f0_model: Some(PathBuf::from("f0.onnx")),
+            passthrough: true,
+            chunk_ms: 25,
+            ..Default::default()
+        };
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("multiple of 10"));
+        config.chunk_ms = 30;
+        config.validate().unwrap();
+        assert_eq!(config.chunk_samples(44_100, 48_000).unwrap(), (1323, 1440));
+        assert!(config.chunk_samples(22_050, 48_000).is_err());
+        assert!(config.chunk_samples(48_000, 22_050).is_err());
+        config.chunk_ms = 20;
+        assert_eq!(config.chunk_samples(22_050, 48_000).unwrap(), (441, 960));
+    }
+
+    #[test]
+    fn model_free_passthrough_keeps_arbitrary_chunk_duration() {
+        let config = RealtimeConfig {
+            passthrough: true,
+            chunk_ms: 25,
+            ..Default::default()
+        };
+        config.validate().unwrap();
+        assert_eq!(config.chunk_samples(16_000, 48_000).unwrap(), (400, 1200));
     }
 
     #[test]
@@ -1436,6 +2153,39 @@ mod tests {
     }
 
     #[test]
+    fn passthrough_clips_resampling_overshoot_at_unity_gain() {
+        for output_gain in [1.0, 0.99] {
+            let live = LiveParams {
+                output_gain,
+                ..Default::default()
+            };
+            let mut processor = PassthroughProcessor::new(
+                DenoiserMode::Off,
+                NoiseGateShaping::default(),
+                32_000,
+                48_000,
+                None,
+                #[cfg(feature = "gtcrn")]
+                vc_core::denoise::GtcrnBackend::OrtCpu,
+                &live,
+            )
+            .unwrap();
+            let audio: Vec<_> = (0..3200)
+                .map(|i| if (i / 32) % 2 == 0 { 1.0 } else { -1.0 })
+                .collect();
+            let mut prepared = Vec::new();
+            for _ in 0..3 {
+                let stats = processor
+                    .process_chunk(&audio, &live, &mut prepared)
+                    .unwrap();
+                assert!(prepared.iter().all(|v| v.abs() <= 1.0));
+                assert_eq!(stats.output_rms, dsp::rms(&prepared));
+            }
+            assert!(prepared.iter().any(|v| v.abs() == 1.0));
+        }
+    }
+
+    #[test]
     fn passthrough_processor_applies_live_noise_gate() {
         let live = LiveParams {
             noise_gate_enabled: true,
@@ -1492,10 +2242,18 @@ mod tests {
     }
 
     #[test]
-    fn silent_output_does_not_fill_the_output_ring() {
-        assert!(should_queue_silent_output(0, 1_000));
-        assert!(should_queue_silent_output(1_000, 1_000));
-        assert!(!should_queue_silent_output(1_001, 1_000));
+    fn quiet_and_weak_output_are_queued_and_only_overflow_is_counted() {
+        let (mut tx, mut rx) = RingBuffer::new(16);
+        let telemetry = Telemetry::default();
+        tx.push_entire_slice(&[0.5; 8]).unwrap();
+        let output = [0.0, 1e-12, 0.5, -0.0];
+        queue_output(&mut tx, &output, &telemetry);
+        assert_eq!(telemetry.snapshot().output_dropped_samples, 0);
+        let mut result = [0.0; 12];
+        rx.pop_entire_slice(&mut result).unwrap();
+        assert_eq!(&result[8..], &output);
+        queue_output(&mut tx, &[0.0; 20], &telemetry);
+        assert_eq!(telemetry.snapshot().output_dropped_samples, 4);
     }
 
     #[test]

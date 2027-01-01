@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use vc_core::model_rvc::GpuPriority;
 use vc_core::validation::{
-    validate_conversion_timing, validate_non_negative_f32, validate_unit_interval,
-    ConversionTiming, ConversionTimingLimits, CONVERSION_TIMING_LIMITS,
+    validate_conversion_timing, validate_non_negative_f32, validate_rvc_chunk_ms,
+    validate_unit_interval, ConversionTiming, ConversionTimingLimits, CONVERSION_TIMING_LIMITS,
 };
 use vc_core::Provider;
 
@@ -23,7 +23,13 @@ use vc_core::Provider;
 pub const CONFIG_ENV: &str = "VC_RS_VST3_CONFIG";
 pub const PLUGIN_MIN_EXTRA_CONVERT_MS: u32 = 100;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomEmbedder {
+    pub path: PathBuf,
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 // Lenient: unknown/legacy keys (e.g. `pitch_shift`, now a DAW parameter) are
 // ignored rather than rejected, so older config files keep parsing.
 #[serde(default)]
@@ -32,6 +38,10 @@ pub struct PluginConfig {
     pub embedder: PathBuf,
     pub f0_model: PathBuf,
     pub embedder_output: Option<String>,
+    /// Optional managed identity; old paths remain Custom until explicitly changed.
+    pub embedder_package: Option<vc_models::Selection>,
+    /// Remember both path and advanced output override when leaving Custom.
+    pub custom_embedder: Option<CustomEmbedder>,
     /// Legacy config key kept for lenient parsing only. TensorRT engine paths
     /// are no longer user-provided; native TensorRT builds cache entries from
     /// the ONNX model and fixed profile.
@@ -56,7 +66,9 @@ pub struct PluginConfig {
     pub sola_search_ms: u32,
     pub rvc_output_tail_discard_ms: u32,
     pub extra_convert_ms: u32,
-    /// "sola" | "psola".
+    /// Config-only advanced choice: "sola" | "psola" | "phase-vocoder".
+    /// Keep it in persisted state so older project/preset choices survive even
+    /// though the editor has no selector. Applied on Load / Reload.
     pub smoother: String,
     pub volume_envelope: bool,
     pub rms_mix_rate: f32,
@@ -73,6 +85,8 @@ impl Default for PluginConfig {
             embedder: PathBuf::new(),
             f0_model: PathBuf::new(),
             embedder_output: None,
+            embedder_package: None,
+            custom_embedder: None,
             rvc_engine: None,
             provider: default_provider().to_string(),
             gpu_priority: "high".to_string(),
@@ -87,7 +101,7 @@ impl Default for PluginConfig {
             sola_search_ms: 12,
             rvc_output_tail_discard_ms: 10,
             extra_convert_ms: 100,
-            smoother: "sola".to_string(),
+            smoother: "phase-vocoder".to_string(),
             volume_envelope: false,
             rms_mix_rate: 0.0,
             auto_output_gain: false,
@@ -107,35 +121,25 @@ impl PluginConfig {
     }
 
     pub fn provider(&self) -> Provider {
-        match self.provider.trim().to_ascii_lowercase().as_str() {
-            "windowsml" | "windows-ml" | "winml" => Provider::WindowsMl,
-            "windowsml-cpu" | "windows-ml-cpu" | "winml-cpu" => Provider::WindowsMlCpu,
-            "windowsml-directml"
-            | "windows-ml-directml"
-            | "winml-directml"
-            | "windowsml-dml"
-            | "winml-dml" => Provider::WindowsMlDirectMl,
-            "windowsml-nvtrtx" | "windows-ml-nvtrtx" | "winml-nvtrtx" | "windowsml-tensorrt"
-            | "winml-tensorrt" => Provider::WindowsMlNvTensorRtRtx,
-            "windowsml-openvino" | "windows-ml-openvino" | "winml-openvino" => {
-                Provider::WindowsMlOpenVino
+        // Shared parser (canonical names + aliases); unknown spellings fall back
+        // to CPU as before. Native GPU spellings ("cuda"/"tensorrt") still route
+        // through `gpu_provider` so they resolve to whichever GPU backend this
+        // package was compiled with; the windowsml catalog EPs pass through.
+        match Provider::from_name(&self.provider) {
+            Some(provider) if provider.is_cuda() || provider.is_tensorrt() => {
+                gpu_provider(provider.label())
             }
-            "windowsml-qnn" | "windows-ml-qnn" | "winml-qnn" => Provider::WindowsMlQnn,
-            "windowsml-migraphx" | "windows-ml-migraphx" | "winml-migraphx" => {
-                Provider::WindowsMlMiGraphX
-            }
-            "windowsml-vitisai" | "windows-ml-vitisai" | "winml-vitisai" => {
-                Provider::WindowsMlVitisAi
-            }
-            "cuda" => gpu_provider("cuda"),
-            "tensorrt" | "trt" | "tensor-rt" => gpu_provider("tensorrt"),
-            _ => Provider::Cpu,
+            Some(provider) => provider,
+            None => Provider::Cpu,
         }
     }
 
     pub fn smoothing_kind(&self) -> vc_core::sola::SmoothingKind {
+        // Serde supplies the new default only for missing keys. Preserve saved
+        // selections and the legacy SOLA fallback for unrecognized values.
         match self.smoother.trim().to_ascii_lowercase().as_str() {
             "psola" => vc_core::sola::SmoothingKind::Psola,
+            "phase-vocoder" => vc_core::sola::SmoothingKind::PhaseVocoder,
             _ => vc_core::sola::SmoothingKind::Sola,
         }
     }
@@ -162,6 +166,7 @@ impl PluginConfig {
             },
             limits,
         )?;
+        validate_rvc_chunk_ms(self.chunk_ms)?;
         validate_non_negative_f32("F0 threshold", self.f0_threshold)?;
         validate_non_negative_f32("silence threshold", self.silence_threshold)?;
         validate_non_negative_f32("noise gate attack (ms)", self.noise_gate_attack_ms)?;
@@ -171,6 +176,14 @@ impl PluginConfig {
         validate_non_negative_f32("target output RMS", self.target_output_rms)?;
         validate_non_negative_f32("max output gain", self.max_output_gain)?;
         Ok(())
+    }
+
+    pub fn validated_chunk_samples(&self, sample_rate: u32) -> anyhow::Result<usize> {
+        self.validate()?;
+        Ok(
+            vc_core::validation::RvcChunkTiming::from_ms(self.chunk_ms, sample_rate)?
+                .input_chunk_samples,
+        )
     }
 
     /// Locate and parse the config file. Returns the default config when no file
@@ -188,7 +201,10 @@ impl PluginConfig {
                     }
                     Err(err) => {
                         nice_plug::nice_error!("vc-vst3: invalid config {}: {err}", path.display());
-                        Self::default()
+                        // Keep parseable settings visible so the worker can
+                        // surface the error and the editor can correct them.
+                        // Replacing 25 ms with defaults would hide the cause.
+                        config
                     }
                 },
                 Err(err) => {
@@ -222,31 +238,12 @@ impl PluginConfig {
 }
 
 // The default provider tracks the backend this package was built with, so a
-// fresh instance is usable without first opening the GUI to pick one. The
-// variants are mutually exclusive by cargo feature (one per distributed
-// package); a CPU-only build with none of them falls back to "cpu".
-#[cfg(feature = "windowsml")]
+// fresh instance is usable without first opening the GUI to pick one. Shared
+// with the CLI/GUI via `vc_core::default_provider`; the variants are mutually
+// exclusive by cargo feature (one per distributed package), and a CPU-only
+// build with none of them falls back to "cpu".
 fn default_provider() -> &'static str {
-    "windowsml"
-}
-
-#[cfg(all(feature = "tensorrt", not(feature = "windowsml")))]
-fn default_provider() -> &'static str {
-    "tensorrt"
-}
-
-#[cfg(all(
-    feature = "cuda",
-    not(feature = "windowsml"),
-    not(feature = "tensorrt")
-))]
-fn default_provider() -> &'static str {
-    "cuda"
-}
-
-#[cfg(not(any(feature = "windowsml", feature = "tensorrt", feature = "cuda")))]
-fn default_provider() -> &'static str {
-    "cpu"
+    vc_core::default_provider().label()
 }
 
 /// Resolve a requested GPU provider ("cuda" or "tensorrt") to the GPU backend
@@ -308,6 +305,40 @@ fn os_config_dir() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn smoother_defaults_only_when_missing_and_preserves_saved_choices() {
+        use vc_core::sola::SmoothingKind;
+        for (source, expected) in [
+            ("", SmoothingKind::PhaseVocoder),
+            ("smoother = 'sola'", SmoothingKind::Sola),
+            ("smoother = 'psola'", SmoothingKind::Psola),
+            ("smoother = 'phase-vocoder'", SmoothingKind::PhaseVocoder),
+            ("smoother = 'unknown'", SmoothingKind::Sola),
+        ] {
+            let settings: super::PluginConfig = toml::from_str(source).unwrap();
+            assert_eq!(settings.smoothing_kind(), expected);
+            let saved = toml::to_string(&settings).unwrap();
+            let restored: super::PluginConfig = toml::from_str(&saved).unwrap();
+            assert_eq!(restored.smoother, settings.smoother);
+            assert_eq!(restored.smoothing_kind(), expected);
+        }
+    }
+
+    #[test]
+    fn openvino_device_selection_survives_plugin_state_round_trip() {
+        for name in [
+            "windowsml-openvino",
+            "windowsml-openvino-cpu",
+            "windowsml-openvino-gpu",
+            "windowsml-openvino-npu",
+        ] {
+            let config: super::PluginConfig =
+                toml::from_str(&format!("provider = '{name}'")).unwrap();
+            let restored: super::PluginConfig =
+                toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(restored.provider().label(), name);
+        }
+    }
     use super::*;
 
     #[test]
@@ -333,5 +364,27 @@ mod tests {
         assert!(config.validate().is_err());
         let config: PluginConfig = toml::from_str("extra_convert_ms = 3001").unwrap();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn persisted_chunk_settings_obey_rvc_frame_and_host_sample_grids() {
+        let config: PluginConfig = toml::from_str("chunk_ms = 25").unwrap();
+        assert_eq!(config.chunk_ms, 25);
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("multiple of 10"));
+        let config: PluginConfig = toml::from_str("chunk_ms = 30").unwrap();
+        assert_eq!(config.validated_chunk_samples(44_100).unwrap(), 1323);
+        assert!(config.validated_chunk_samples(22_050).is_err());
+        let config: PluginConfig = toml::from_str("chunk_ms = 20").unwrap();
+        assert_eq!(config.validated_chunk_samples(22_050).unwrap(), 441);
+        assert_eq!(
+            PluginConfig::default()
+                .validated_chunk_samples(48_000)
+                .unwrap(),
+            24_000
+        );
     }
 }

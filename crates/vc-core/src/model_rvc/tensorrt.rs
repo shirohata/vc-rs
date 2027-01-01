@@ -26,6 +26,8 @@ use super::onnx_meta::RvcIoNames;
 #[cfg(feature = "ort")]
 use super::sessions::HubertEmbedderSession;
 use super::shape::onnx_silence_front_feature_frames;
+#[cfg(feature = "ort")]
+use super::shape::rvc_output_samples_for_context;
 
 // Fixed-shape GPU bindings are intentionally model-worker state, not audio callback state.
 // Keep CUDA Graph tensor addresses stable for each session; do not allocate or re-bind them on chunk runs.
@@ -118,25 +120,31 @@ impl TensorRtSessionProfile {
     // model's actual input names, so use the resolved aliases, not the canonical
     // vcclient `feats`/`pitch`/`pitchf` literals (RVC WebUI and third-party
     // converter exports name them differently).
-    pub(super) fn rvc(frames: usize, channels: usize, names: &RvcIoNames) -> Self {
+    //
+    // `stream_frame_hop` is `Some(frame_hop)` for a streaming export, which adds
+    // the dynamic NSF source-noise input `nsf_noise` `[1, frames*frame_hop, 1]` to
+    // the optimization profile (`phase_in` is static `[1,1,1]`, so it needs no
+    // profile entry and is added as a scalar at engine load).
+    pub(super) fn rvc(
+        frames: usize,
+        channels: usize,
+        names: &RvcIoNames,
+        stream_frame_hop: Option<usize>,
+    ) -> Self {
         let mut inputs = vec![
             TensorRtInputShape {
                 name: names.feats.clone(),
                 dims: vec![1, frames, channels],
             },
+            TensorRtInputShape {
+                name: names.pitch.clone(),
+                dims: vec![1, frames],
+            },
+            TensorRtInputShape {
+                name: names.pitchf.clone(),
+                dims: vec![1, frames],
+            },
         ];
-        if let Some(pitch) = names.pitch.as_ref() {
-            inputs.push(TensorRtInputShape {
-                name: pitch.clone(),
-                dims: vec![1, frames],
-            });
-        }
-        if let Some(pitchf) = names.pitchf.as_ref() {
-            inputs.push(TensorRtInputShape {
-                name: pitchf.clone(),
-                dims: vec![1, frames],
-            });
-        }
         // Latent-noise input, when the export exposes it: [1, inter_channels,
         // frames]. Including it in the fixed profile makes the native builder's
         // optimization profile and the IoBinding shapes agree with the model.
@@ -144,6 +152,24 @@ impl TensorRtSessionProfile {
             inputs.push(TensorRtInputShape {
                 name: rnd.name.clone(),
                 dims: vec![1, rnd.channels.max(0) as usize, frames],
+            });
+        }
+        // Streaming NSF source noise on the output-sample grid. `audio_len` is
+        // `frames * frame_hop`; it must be in the profile because that axis is
+        // dynamic in the model.
+        if let (Some(frame_hop), Some(nsf_noise)) = (stream_frame_hop, names.nsf_noise.as_ref()) {
+            inputs.push(TensorRtInputShape {
+                name: nsf_noise.clone(),
+                dims: vec![
+                    1,
+                    frames.saturating_mul(
+                        names
+                            .stream_layout
+                            .as_deref()
+                            .map_or(frame_hop, |s| s.noise_frame_hop),
+                    ),
+                    1,
+                ],
             });
         }
         Self::new(ModelRole::Rvc, inputs)
@@ -477,13 +503,22 @@ impl RmvpeTensorRtPinnedBinding {
 pub(super) struct RvcTensorRtPinnedBinding {
     pub(super) binding: IoBinding,
     pub(super) feats: Tensor<f32>,
-    pub(super) pitch: Option<Tensor<i64>>,
-    pub(super) pitchf: Option<Tensor<f32>>,
+    pub(super) pitch: Tensor<i64>,
+    pub(super) pitchf: Tensor<f32>,
     pub(super) p_len: Tensor<i64>,
     pub(super) sid: Tensor<i64>,
     /// Latent-noise input buffer, when the export takes `rnd`. Re-bound per run
     /// like `feats`, since fresh noise is copied in each chunk.
     pub(super) rnd: Option<Tensor<f32>>,
+    /// Streaming-export NSF source noise `[1, audio_len, 1]`. Re-bound per run
+    /// like `rnd`; present iff the model is a streaming export.
+    pub(super) nsf_noise: Option<Tensor<f32>>,
+    /// Streaming-export window-start NSF phase `[1, 1, 1]`. Re-bound per run
+    /// (it changes every chunk).
+    pub(super) phase_in: Option<Tensor<f32>>,
+    /// Streaming-export per-sample NSF phase output `[1, audio_len, 1]`, bound
+    /// once like `audio`; the caller reads the next window's `phase_in` from it.
+    pub(super) phase_out: Option<Tensor<f32>>,
     pub(super) output: Tensor<f32>,
     pub(super) _input_allocator: Allocator,
     pub(super) _output_allocator: Allocator,
@@ -503,10 +538,7 @@ fn rvc_rnd_shape(names: &RvcIoNames, frame_len: i64) -> Result<Option<Vec<usize>
     let Some(rnd) = names.rnd.as_ref() else {
         return Ok(None);
     };
-    let channels = usize::try_from(rnd.channels)
-        .ok()
-        .filter(|channels| *channels > 0)
-        .ok_or_else(|| anyhow!("RVC '{}' input has non-positive channel count", rnd.name))?;
+    let channels = rnd.validate_channels()?.get();
     let frames = usize::try_from(frame_len).context("RVC rnd frame count does not fit usize")?;
     Ok(Some(vec![1, channels, frames]))
 }
@@ -526,22 +558,51 @@ impl RvcTensorRtPinnedBinding {
         speaker_id: i64,
         gpu_device_id: u32,
         names: &RvcIoNames,
+        // Streaming exports: NSF output-sample length `audio_len = frames *
+        // frame_hop`. `Some` iff the model is a streaming export, in which case
+        // the NSF noise/phase I/O is allocated and bound below.
+        stream_audio_len: Option<usize>,
     ) -> Result<Self> {
         let input_allocator =
             tensor_rt_pinned_allocator(session, MemoryType::CPUInput, gpu_device_id)?;
         let output_allocator =
             tensor_rt_pinned_allocator(session, MemoryType::CPUOutput, gpu_device_id)?;
+        Self::new_with_allocators(
+            session,
+            feats_shape,
+            pitch_shape,
+            output_shape,
+            frame_len,
+            speaker_id,
+            names,
+            stream_audio_len,
+            input_allocator,
+            output_allocator,
+        )
+    }
+
+    // The binding contract is identical for CPU test allocators and CUDA-pinned
+    // production allocators. Keep one constructor so legacy output regression
+    // tests exercise the actual input/output bindings without requiring an EP.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_allocators(
+        session: &Session,
+        feats_shape: &[usize],
+        pitch_shape: &[usize],
+        output_shape: &[usize],
+        frame_len: i64,
+        speaker_id: i64,
+        names: &RvcIoNames,
+        stream_audio_len: Option<usize>,
+        input_allocator: Allocator,
+        output_allocator: Allocator,
+    ) -> Result<Self> {
         let feats = Tensor::<f32>::new(&input_allocator, feats_shape.to_vec())
             .context("failed to allocate TensorRT RVC input 'feats'")?;
-        let (pitch, pitchf) = if names.has_pitch {
-            let pitch = Tensor::<i64>::new(&input_allocator, pitch_shape.to_vec())
-                .context("failed to allocate TensorRT RVC input 'pitch'")?;
-            let pitchf = Tensor::<f32>::new(&input_allocator, pitch_shape.to_vec())
-                .context("failed to allocate TensorRT RVC input 'pitchf'")?;
-            (Some(pitch), Some(pitchf))
-        } else {
-            (None, None)
-        };
+        let pitch = Tensor::<i64>::new(&input_allocator, pitch_shape.to_vec())
+            .context("failed to allocate TensorRT RVC input 'pitch'")?;
+        let pitchf = Tensor::<f32>::new(&input_allocator, pitch_shape.to_vec())
+            .context("failed to allocate TensorRT RVC input 'pitchf'")?;
         let mut p_len = Tensor::<i64>::new(&input_allocator, vec![1usize])
             .context("failed to allocate TensorRT RVC input 'p_len'")?;
         let mut sid = Tensor::<i64>::new(&input_allocator, vec![1usize])
@@ -557,6 +618,42 @@ impl RvcTensorRtPinnedBinding {
             ),
             None => None,
         };
+        // Streaming NSF I/O (allocated only for streaming exports). `nsf_noise`
+        // and `phase_in` are inputs re-bound per run like `rnd`; `phase_out` is a
+        // per-sample output bound once like `audio`. A legacy scalar/no output
+        // uses CPU phase accumulation; it must not disable either input or be
+        // bound to a per-sample buffer. onnx_meta validates the output contract.
+        let (nsf_noise, phase_in, mut phase_out) = match stream_audio_len {
+            Some(audio_len) => {
+                if names.nsf_noise.is_none() {
+                    bail!("streaming RVC binding requires an 'nsf_noise' input name");
+                }
+                if names.phase_in.is_none() {
+                    bail!("streaming RVC binding requires a 'phase_in' input name");
+                }
+                let nsf_noise = Tensor::<f32>::new(&input_allocator, vec![1, audio_len, 1])
+                    .context("failed to allocate TensorRT RVC input 'nsf_noise'")?;
+                let phase_in =
+                    Tensor::<f32>::new(&input_allocator, vec![1usize, 1, names.phase_channels()])
+                        .context("failed to allocate TensorRT RVC input 'phase_in'")?;
+                let phase_out = match names.per_sample_phase_out() {
+                    Some(_) => Some(
+                        Tensor::<f32>::new(
+                            &output_allocator,
+                            vec![
+                                1,
+                                output_shape.iter().product::<usize>(),
+                                names.phase_channels(),
+                            ],
+                        )
+                        .context("failed to allocate TensorRT RVC output 'streaming_nsf_phase'")?,
+                    ),
+                    None => None,
+                };
+                (Some(nsf_noise), Some(phase_in), phase_out)
+            }
+            None => (None, None, None),
+        };
         let mut output = Tensor::<f32>::new(&output_allocator, output_shape.to_vec())
             .context("failed to allocate TensorRT RVC output 'audio'")?;
         let mut binding = session
@@ -568,6 +665,14 @@ impl RvcTensorRtPinnedBinding {
         binding
             .bind_input(names.sid.as_str(), &sid)
             .context("failed to bind TensorRT RVC input 'sid'")?;
+        // Bind the per-sample NSF phase output once; its address stays stable and
+        // the pinned buffer is read back after each run.
+        if let (Some(phase_out_name), Some(phase_out)) =
+            (names.per_sample_phase_out(), phase_out.as_mut())
+        {
+            bind_output_tensor(&mut binding, phase_out_name, phase_out)
+                .context("failed to bind TensorRT RVC output 'streaming_nsf_phase'")?;
+        }
         bind_output_tensor(&mut binding, names.audio.as_str(), &mut output)
             .context("failed to bind TensorRT RVC output 'audio'")?;
         Ok(Self {
@@ -578,6 +683,9 @@ impl RvcTensorRtPinnedBinding {
             p_len,
             sid,
             rnd,
+            nsf_noise,
+            phase_in,
+            phase_out,
             output,
             _input_allocator: input_allocator,
             _output_allocator: output_allocator,
@@ -918,10 +1026,10 @@ pub(super) struct RvcTensorRtGraphBinding {
     pub(super) binding: IoBinding,
     pub(super) host_feats: Tensor<f32>,
     pub(super) device_feats: Tensor<f32>,
-    pub(super) host_pitch: Option<Tensor<i64>>,
-    pub(super) device_pitch: Option<Tensor<i64>>,
-    pub(super) host_pitchf: Option<Tensor<f32>>,
-    pub(super) device_pitchf: Option<Tensor<f32>>,
+    pub(super) host_pitch: Tensor<i64>,
+    pub(super) device_pitch: Tensor<i64>,
+    pub(super) host_pitchf: Tensor<f32>,
+    pub(super) device_pitchf: Tensor<f32>,
     pub(super) host_p_len: Tensor<i64>,
     pub(super) device_p_len: Tensor<i64>,
     pub(super) host_sid: Tensor<i64>,
@@ -969,40 +1077,18 @@ impl RvcTensorRtGraphBinding {
         let mut device_feats = Tensor::<f32>::new(&device_allocator, feats_shape.to_vec())
             .context("failed to allocate TensorRT RVC CUDA input 'feats'")?;
         copy_f32_tensor_to_device(&host_feats, &mut device_feats, "feats")?;
-
-        let mut binding = session
-            .create_binding()
-            .context("failed to create RVC CUDA device IoBinding")?;
-        binding
-            .bind_input(names.feats.as_str(), &device_feats)
-            .context("failed to bind TensorRT RVC CUDA input 'feats'")?;
-
-        let (host_pitch, device_pitch, host_pitchf, device_pitchf) = if names.has_pitch {
-            let pitch_name = names.pitch.as_deref().unwrap();
-            let pitchf_name = names.pitchf.as_deref().unwrap();
-            let mut host_pitch = Tensor::<i64>::new(&host_input_allocator, pitch_shape.to_vec())
-                .context("failed to allocate TensorRT RVC host input 'pitch'")?;
-            fill_i64_tensor(&mut host_pitch, 1, pitch_name)?;
-            let mut device_pitch = Tensor::<i64>::new(&device_allocator, pitch_shape.to_vec())
-                .context("failed to allocate TensorRT RVC CUDA input 'pitch'")?;
-            copy_i64_tensor_to_device(&host_pitch, &mut device_pitch, pitch_name)?;
-            let mut host_pitchf = Tensor::<f32>::new(&host_input_allocator, pitch_shape.to_vec())
-                .context("failed to allocate TensorRT RVC host input 'pitchf'")?;
-            zero_f32_tensor(&mut host_pitchf, pitchf_name)?;
-            let mut device_pitchf = Tensor::<f32>::new(&device_allocator, pitch_shape.to_vec())
-                .context("failed to allocate TensorRT RVC CUDA input 'pitchf'")?;
-            copy_f32_tensor_to_device(&host_pitchf, &mut device_pitchf, pitchf_name)?;
-            binding
-                .bind_input(pitch_name, &device_pitch)
-                .context("failed to bind TensorRT RVC CUDA input 'pitch'")?;
-            binding
-                .bind_input(pitchf_name, &device_pitchf)
-                .context("failed to bind TensorRT RVC CUDA input 'pitchf'")?;
-            (Some(host_pitch), Some(device_pitch), Some(host_pitchf), Some(device_pitchf))
-        } else {
-            (None, None, None, None)
-        };
-
+        let mut host_pitch = Tensor::<i64>::new(&host_input_allocator, pitch_shape.to_vec())
+            .context("failed to allocate TensorRT RVC host input 'pitch'")?;
+        fill_i64_tensor(&mut host_pitch, 1, "pitch")?;
+        let mut device_pitch = Tensor::<i64>::new(&device_allocator, pitch_shape.to_vec())
+            .context("failed to allocate TensorRT RVC CUDA input 'pitch'")?;
+        copy_i64_tensor_to_device(&host_pitch, &mut device_pitch, "pitch")?;
+        let mut host_pitchf = Tensor::<f32>::new(&host_input_allocator, pitch_shape.to_vec())
+            .context("failed to allocate TensorRT RVC host input 'pitchf'")?;
+        zero_f32_tensor(&mut host_pitchf, "pitchf")?;
+        let mut device_pitchf = Tensor::<f32>::new(&device_allocator, pitch_shape.to_vec())
+            .context("failed to allocate TensorRT RVC CUDA input 'pitchf'")?;
+        copy_f32_tensor_to_device(&host_pitchf, &mut device_pitchf, "pitchf")?;
         let mut host_p_len = Tensor::<i64>::new(&host_input_allocator, vec![1usize])
             .context("failed to allocate TensorRT RVC host input 'p_len'")?;
         write_scalar_i64_tensor(&mut host_p_len, frame_len, "p_len")?;
@@ -1019,6 +1105,18 @@ impl RvcTensorRtGraphBinding {
             .context("failed to allocate TensorRT RVC CUDA output 'audio'")?;
         let host_output = Tensor::<f32>::new(&host_output_allocator, output_shape.to_vec())
             .context("failed to allocate TensorRT RVC host output 'audio'")?;
+        let mut binding = session
+            .create_binding()
+            .context("failed to create RVC CUDA device IoBinding")?;
+        binding
+            .bind_input(names.feats.as_str(), &device_feats)
+            .context("failed to bind TensorRT RVC CUDA input 'feats'")?;
+        binding
+            .bind_input(names.pitch.as_str(), &device_pitch)
+            .context("failed to bind TensorRT RVC CUDA input 'pitch'")?;
+        binding
+            .bind_input(names.pitchf.as_str(), &device_pitchf)
+            .context("failed to bind TensorRT RVC CUDA input 'pitchf'")?;
         binding
             .bind_input(names.p_len.as_str(), &device_p_len)
             .context("failed to bind TensorRT RVC CUDA input 'p_len'")?;
@@ -1210,12 +1308,17 @@ pub(super) fn derive_rvc_feature_len(
     contentvec_frames: usize,
     extra_convert_samples: usize,
     rvc_sample_rate: u32,
+    output_samples: usize,
 ) -> Result<usize> {
     let frames2 = contentvec_frames
         .checked_mul(2)
         .context("RVC feature length overflow")?;
-    let silence_front_frames =
-        onnx_silence_front_feature_frames(extra_convert_samples, rvc_sample_rate);
+    let silence_front_frames = onnx_silence_front_feature_frames(
+        extra_convert_samples,
+        rvc_sample_rate,
+        frames2,
+        output_samples,
+    );
     let feature_len = if silence_front_frames > 0 && silence_front_frames < frames2 {
         frames2 - silence_front_frames
     } else {
@@ -1223,6 +1326,9 @@ pub(super) fn derive_rvc_feature_len(
     };
     if feature_len == 0 {
         bail!("derived zero RVC frames");
+    }
+    if feature_len as u64 * (rvc_sample_rate as u64) < output_samples as u64 * 100 {
+        bail!("ContentVec output cannot supply the requested RVC audio length");
     }
     Ok(feature_len)
 }
@@ -1240,8 +1346,12 @@ pub(super) fn tensor_rt_warmup_feature_len(
     embedder.extract_into(&silence, &mut features)?;
     let contentvec_output_shape = features.shape.clone();
     let contentvec_frames = feature_len_from_shape(&features.shape, "embedder warmup output")?;
-    let feature_len =
-        derive_rvc_feature_len(contentvec_frames, extra_convert_samples, rvc_sample_rate)?;
+    let feature_len = derive_rvc_feature_len(
+        contentvec_frames,
+        extra_convert_samples,
+        rvc_sample_rate,
+        rvc_output_samples_for_context(input_samples_16k, extra_convert_samples, rvc_sample_rate),
+    )?;
     info!(
         "TensorRT warmup derived RVC frame count: contentvec_input_samples={} rvc_frames={}",
         input_samples_16k, feature_len
@@ -1375,7 +1485,7 @@ pub(super) fn tensor_rt_cache_key(profile_shapes: &str) -> String {
 }
 
 pub(super) fn provider_uses_fixed_shape(provider: Provider) -> bool {
-    provider.is_tensorrt() || provider.is_cuda()
+    provider.uses_fixed_shape()
 }
 
 #[cfg(feature = "ort")]
@@ -1625,14 +1735,17 @@ mod tests {
         let rvc_rate = 48_000;
         // No extra convert window -> no leading silence to trim -> exactly 2x,
         // matching the realtime pipeline's repeat_frames(2).
-        assert_eq!(derive_rvc_feature_len(100, 0, rvc_rate).unwrap(), 200);
+        assert_eq!(
+            derive_rvc_feature_len(100, 0, rvc_rate, 48_000).unwrap(),
+            200
+        );
 
         // With a nonzero extra window the result is 2x minus the trimmed leading
         // silence frames, exactly what tensor_rt_warmup_feature_len computes from
         // a run (repeat_frames(2) followed by trim_front_frames).
         let frames = 100usize;
         let extra = 48_000usize;
-        let silence_front = onnx_silence_front_feature_frames(extra, rvc_rate);
+        let silence_front = onnx_silence_front_feature_frames(extra, rvc_rate, 200, 48_000);
         assert!(
             silence_front > 0,
             "test input should exercise the trim branch"
@@ -1640,42 +1753,26 @@ mod tests {
         let frames2 = frames * 2;
         let expected = frames2 - silence_front;
         assert_eq!(
-            derive_rvc_feature_len(frames, extra, rvc_rate).unwrap(),
+            derive_rvc_feature_len(frames, extra, rvc_rate, 48_000).unwrap(),
             expected
         );
     }
 
     #[test]
     fn derive_rvc_feature_len_rejects_zero_frames() {
-        assert!(derive_rvc_feature_len(0, 0, 48_000).is_err());
+        assert!(derive_rvc_feature_len(0, 0, 48_000, 1).is_err());
     }
 
     #[test]
-    fn rvc_profile_for_f0_enabled_model_includes_pitch_inputs() {
-        let names = RvcIoNames::canonical();
-        let shape = TensorRtInputShape::rvc(100, 768, &names);
-        assert_eq!(shape.fixed_inputs.len(), 3);
-        assert_eq!(shape.fixed_input_dims("feats").unwrap(), &[1, 100, 768]);
-        assert_eq!(shape.fixed_input_dims("pitch").unwrap(), &[1, 100]);
-        assert_eq!(shape.fixed_input_dims("pitchf").unwrap(), &[1, 100]);
-    }
-
-    #[test]
-    fn rvc_profile_for_f0_disabled_model_omits_pitch_inputs() {
-        let names = RvcIoNames {
-            feats: "feats".to_string(),
-            p_len: "p_len".to_string(),
-            pitch: None,
-            pitchf: None,
-            sid: "sid".to_string(),
-            audio: "audio".to_string(),
-            rnd: None,
-            has_pitch: false,
-        };
-        let shape = TensorRtInputShape::rvc(100, 768, &names);
-        assert_eq!(shape.fixed_inputs.len(), 1);
-        assert_eq!(shape.fixed_input_dims("feats").unwrap(), &[1, 100, 768]);
-        assert!(shape.fixed_input_dims("pitch").is_err());
-        assert!(shape.fixed_input_dims("pitchf").is_err());
+    fn fixed_profiles_keep_the_same_complete_candidate_as_runtime() {
+        assert_eq!(
+            derive_rvc_feature_len(20, 5424, 48_000, 14_736).unwrap(),
+            31
+        );
+        assert_eq!(
+            derive_rvc_feature_len(16, 1200, 48_000, 15_120).unwrap(),
+            32
+        );
+        assert!(derive_rvc_feature_len(15, 1200, 48_000, 15_120).is_err());
     }
 }

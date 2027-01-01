@@ -21,16 +21,8 @@ use crate::Provider;
 
 use super::feature::FeatureTensor;
 use super::native_tensorrt::{NativeContentVecEngine, NativeRmvpeEngine, NativeRvcEngine};
-#[cfg(feature = "ort")]
-use super::noise::GaussianNoise;
 use super::onnx_meta::{read_model_io, RvcIoNames};
 use super::tensorrt::*;
-
-// Fixed seed for the RVC latent-noise generator: reproducible across runs while
-// still advancing per chunk (each chunk draws fresh, independent noise like the
-// reference `torch.randn`). Spells "RVCRND" in ASCII for grep-ability.
-#[cfg(feature = "ort")]
-const RVC_RND_SEED: u64 = 0x0000_5256_4352_4e44;
 
 /// Copies an embedder output (`shape` + `data`) into a reused `FeatureTensor`,
 /// clearing it first. Lets the extract paths fill a caller-owned buffer instead
@@ -103,6 +95,8 @@ impl HubertEmbedderSession {
                 tensor_rt_profile.as_ref(),
                 tensor_rt_run_mode,
                 tensor_rt_session_purpose,
+                // ContentVec is never a streaming export; keep its runtime cache.
+                false,
             )?
         };
         info!(
@@ -420,13 +414,15 @@ impl RmvpePitchSession {
                 tensor_rt_profile.as_ref(),
                 tensor_rt_run_mode,
                 tensor_rt_session_purpose,
+                // RMVPE is never a streaming export; keep its runtime cache.
+                false,
             )?
         };
         info!("loaded RMVPE f0 model: {}", path.display());
         Ok(Self {
             #[cfg(feature = "ort")]
             session,
-            provider,
+            provider: provider_for_model_role(provider, ModelRole::Rmvpe),
             tensor_rt_profile,
             tensor_rt_run_mode,
             #[cfg(feature = "ort")]
@@ -714,47 +710,68 @@ impl RmvpePitchSession {
     }
 }
 
-// Per-session latent-noise generator for RVC exports that take the VITS
-// reparameterization noise `z` (`rnd`) as a generator input. Present only when
-// the model exposes that input; the generator and scratch buffer are reused
-// across chunks so the realtime path never allocates a fresh noise Vec, and the
-// generator advances per chunk so successive chunks draw independent noise.
+// Resolved latent-noise binding: the model's `rnd` input name, its
+// `[1, channels, frame_len]` shape, and the caller-supplied channel-major data.
 #[cfg(feature = "ort")]
-struct RvcRndState {
-    name: String,
-    channels: usize,
-    generator: GaussianNoise,
-    scratch: Vec<f32>,
+type RndBinding<'a> = (&'a str, [usize; 3], &'a [f32]);
+
+// Resolve the model's optional `rnd` (latent-noise) input into a bindable tensor
+// view from the caller-supplied CPU noise window. The noise itself is produced
+// once, backend-neutrally, by the rolling state in `time_state` — this only maps
+// the flat channel-major slice to the model's resolved input name and shape.
+//
+// `(Some(info), Some(data))` -> bind under `info.name` with shape
+// `[1, channels, frame_len]`; `(Some, None)` -> the model needs noise but none
+// was provided (error); `(None, _)` -> the model samples its own noise, so any
+// provided slice is ignored.
+#[cfg(feature = "ort")]
+fn resolve_rnd_input<'a>(
+    io_names: &'a RvcIoNames,
+    frame_len: usize,
+    rnd: Option<&'a [f32]>,
+) -> Result<Option<RndBinding<'a>>> {
+    match (io_names.rnd.as_ref(), rnd) {
+        (Some(info), Some(data)) => {
+            let channels =
+                usize::try_from(info.channels).context("invalid RVC rnd channel count")?;
+            let expected = channels
+                .checked_mul(frame_len)
+                .context("RVC rnd input length overflow")?;
+            if data.len() != expected {
+                bail!(
+                    "RVC rnd length {} does not match channels*frame_len {} ({}*{})",
+                    data.len(),
+                    expected,
+                    channels,
+                    frame_len
+                );
+            }
+            Ok(Some((info.name.as_str(), [1, channels, frame_len], data)))
+        }
+        (Some(info), None) => bail!(
+            "RVC model requires an '{}' latent-noise input but none was provided",
+            info.name
+        ),
+        (None, _) => Ok(None),
+    }
 }
 
+// Pair an optional model input name with caller-supplied data: `(Some, Some)`
+// binds, `(Some, None)` is a contract violation (the model needs it), `(None, _)`
+// means the model has no such input so the data is ignored. Used for the optional
+// streaming `nsf_noise` input.
 #[cfg(feature = "ort")]
-impl RvcRndState {
-    fn from_io_names(io_names: &RvcIoNames) -> Result<Option<Self>> {
-        let Some(rnd) = io_names.rnd.as_ref() else {
-            return Ok(None);
-        };
-        let channels = usize::try_from(rnd.channels)
-            .ok()
-            .filter(|channels| *channels > 0)
-            .ok_or_else(|| anyhow!("RVC '{}' input has non-positive channel count", rnd.name))?;
-        Ok(Some(Self {
-            name: rnd.name.clone(),
-            channels,
-            generator: GaussianNoise::new(RVC_RND_SEED),
-            scratch: Vec::new(),
-        }))
-    }
-
-    /// Refresh the reused scratch with fresh `N(0, 1)` noise shaped
-    /// `[1, channels, frame_len]` and return that shape.
-    fn refresh(&mut self, frame_len: usize) -> Result<[usize; 3]> {
-        let len = self
-            .channels
-            .checked_mul(frame_len)
-            .context("RVC rnd input length overflow")?;
-        self.scratch.resize(len, 0.0);
-        self.generator.fill(&mut self.scratch);
-        Ok([1, self.channels, frame_len])
+fn resolve_optional_input<'a>(
+    name: Option<&'a str>,
+    data: Option<&'a [f32]>,
+    label: &str,
+) -> Result<Option<(&'a str, &'a [f32])>> {
+    match (name, data) {
+        (Some(name), Some(data)) => Ok(Some((name, data))),
+        (Some(name), None) => {
+            bail!("RVC model requires a '{name}' input but no {label} was provided")
+        }
+        (None, _) => Ok(None),
     }
 }
 
@@ -817,12 +834,6 @@ pub(super) struct RvcModelSession {
     /// bind site uses these instead of the canonical vcclient literals so RVC
     /// WebUI / converter exports (`phone`/`nsff0`/`ds`/`rnd`/...) bind correctly.
     io_names: RvcIoNames,
-    /// Latent-noise generator for ORT-backed sessions whose export takes the
-    /// `rnd` input. `None` when the model samples noise internally. The native
-    /// TensorRT path keeps its own generator inside `NativeRvcEngine`, so this
-    /// stays `None` there.
-    #[cfg(feature = "ort")]
-    rnd: Option<RvcRndState>,
 }
 
 impl RvcModelSession {
@@ -867,9 +878,6 @@ impl RvcModelSession {
                 cpu_output_binding: None,
                 expected_feat_channels,
                 io_names,
-                // Native TensorRT generates rnd noise inside NativeRvcEngine.
-                #[cfg(feature = "ort")]
-                rnd: None,
             });
         }
         // CPU/CUDA only: validate via the provider-neutral reader, then load the
@@ -880,12 +888,10 @@ impl RvcModelSession {
             let mut required_inputs = vec![
                 io_names.feats.as_str(),
                 io_names.p_len.as_str(),
+                io_names.pitch.as_str(),
+                io_names.pitchf.as_str(),
                 io_names.sid.as_str(),
             ];
-            if io_names.has_pitch {
-                required_inputs.push(io_names.pitch.as_deref().unwrap());
-                required_inputs.push(io_names.pitchf.as_deref().unwrap());
-            }
             if let Some(rnd) = io_names.rnd.as_ref() {
                 required_inputs.push(rnd.name.as_str());
             }
@@ -895,7 +901,7 @@ impl RvcModelSession {
                 Some(channels) => channels,
                 None => io.feat_channels(&io_names.feats)?,
             };
-            io.validate_rvc_metadata(&io_names)?;
+            io.validate_rvc_metadata()?;
             let session = load_session(
                 path,
                 provider,
@@ -903,9 +909,12 @@ impl RvcModelSession {
                 tensor_rt_profile.as_ref(),
                 tensor_rt_run_mode,
                 tensor_rt_session_purpose,
+                // Streaming RVC exports (nsf_noise/phase I/O) crash the NvTensorRtRtx
+                // EP when it writes its runtime cache on session destroy; disable
+                // that cache for them. Non-streaming RVC keeps it.
+                io_names.nsf_noise.is_some(),
             )?;
             info!("loaded RVC model: {}", path.display());
-            let rnd = RvcRndState::from_io_names(&io_names)?;
             Ok(Self {
                 session: Some(session),
                 provider,
@@ -916,7 +925,6 @@ impl RvcModelSession {
                 cpu_output_binding: None,
                 expected_feat_channels,
                 io_names,
-                rnd,
             })
         }
         #[cfg(not(feature = "ort"))]
@@ -972,20 +980,18 @@ impl RvcModelSession {
                 &feats_shape_usize,
             )?;
             let pitch_shape = [1usize, feature_len];
-            if self.io_names.has_pitch {
-                validate_tensorrt_input_shape(
-                    self.provider,
-                    self.tensor_rt_profile.as_ref(),
-                    self.io_names.pitch.as_deref().unwrap(),
-                    &pitch_shape,
-                )?;
-                validate_tensorrt_input_shape(
-                    self.provider,
-                    self.tensor_rt_profile.as_ref(),
-                    self.io_names.pitchf.as_deref().unwrap(),
-                    &pitch_shape,
-                )?;
-            }
+            validate_tensorrt_input_shape(
+                self.provider,
+                self.tensor_rt_profile.as_ref(),
+                self.io_names.pitch.as_str(),
+                &pitch_shape,
+            )?;
+            validate_tensorrt_input_shape(
+                self.provider,
+                self.tensor_rt_profile.as_ref(),
+                self.io_names.pitchf.as_str(),
+                &pitch_shape,
+            )?;
             let feats_len = feature_len
                 .checked_mul(
                     usize::try_from(feature_channels).context("invalid RVC channel count")?,
@@ -993,6 +999,8 @@ impl RvcModelSession {
                 .context("RVC warmup feats input length overflow")?;
             let feats = Tensor::from_array((feats_shape.clone(), vec![0.0f32; feats_len]))?;
             let p_len = Tensor::from_array(([1usize], vec![feature_len as i64]))?;
+            let pitch = Tensor::from_array((pitch_shape, vec![1i64; feature_len]))?;
+            let pitchf = Tensor::from_array((pitch_shape, vec![0.0f32; feature_len]))?;
             let sid = Tensor::from_array(([1usize], vec![speaker_id]))?;
             // Latent noise (when this export takes it): warmup only learns the
             // output shape, so zeros suffice — the per-chunk path feeds real noise.
@@ -1010,49 +1018,72 @@ impl RvcModelSession {
                 }
                 None => None,
             };
+            // Streaming exports require `nsf_noise` + `phase_in` to run at all;
+            // warmup only learns the output shape, so zeros suffice. Size the NSF
+            // noise from the profile's `[1, audio_len, 1]` entry so it matches the
+            // fixed-shape session. Both names are present together for streaming.
+            let stream = match (
+                self.io_names.nsf_noise.as_deref(),
+                self.io_names.phase_in.as_deref(),
+            ) {
+                (Some(nsf_name), Some(phase_name)) => {
+                    let profile = self.tensor_rt_profile.as_ref().ok_or_else(|| {
+                        anyhow!("streaming RVC warmup requires a fixed-shape profile")
+                    })?;
+                    let dims = profile.fixed_input_dims(nsf_name)?;
+                    let audio_len = *dims.get(1).ok_or_else(|| {
+                        anyhow!("TensorRT RVC 'nsf_noise' profile must be rank-3")
+                    })?;
+                    Some((
+                        nsf_name,
+                        Tensor::from_array(([1usize, audio_len, 1usize], vec![0.0f32; audio_len]))?,
+                        phase_name,
+                        Tensor::from_array((
+                            [1usize, 1, self.io_names.phase_channels()],
+                            vec![0.0f32; self.io_names.phase_channels()],
+                        ))?,
+                    ))
+                }
+                _ => None,
+            };
             let run_start = Instant::now();
             let names = &self.io_names;
             let session = self
                 .session
                 .as_mut()
                 .ok_or_else(|| anyhow!("RVC ORT session is not initialized"))?;
-            let outputs = if names.has_pitch {
-                let pitch = Tensor::from_array((pitch_shape, vec![1i64; feature_len]))?;
-                let pitchf = Tensor::from_array((pitch_shape, vec![0.0f32; feature_len]))?;
-                let pitch_name = names.pitch.as_deref().unwrap();
-                let pitchf_name = names.pitchf.as_deref().unwrap();
-                if let Some((rnd_name, rnd)) = rnd {
+            let outputs = match (rnd, stream) {
+                // Streaming export: feats/p_len/pitch/pitchf/sid + rnd + nsf_noise
+                // + phase_in (all present together).
+                (Some((rnd_name, rnd)), Some((nsf_name, nsf, phase_name, phase))) => {
                     session.run(ort::inputs![
                         names.feats.as_str() => feats,
                         names.p_len.as_str() => p_len,
-                        pitch_name => pitch,
-                        pitchf_name => pitchf,
+                        names.pitch.as_str() => pitch,
+                        names.pitchf.as_str() => pitchf,
                         names.sid.as_str() => sid,
                         rnd_name => rnd,
-                    ])?
-                } else {
-                    session.run(ort::inputs![
-                        names.feats.as_str() => feats,
-                        names.p_len.as_str() => p_len,
-                        pitch_name => pitch,
-                        pitchf_name => pitchf,
-                        names.sid.as_str() => sid,
+                        nsf_name => nsf,
+                        phase_name => phase,
                     ])?
                 }
-            } else {
-                if let Some((rnd_name, rnd)) = rnd {
-                    session.run(ort::inputs![
-                        names.feats.as_str() => feats,
-                        names.p_len.as_str() => p_len,
-                        names.sid.as_str() => sid,
-                        rnd_name => rnd,
-                    ])?
-                } else {
-                    session.run(ort::inputs![
-                        names.feats.as_str() => feats,
-                        names.p_len.as_str() => p_len,
-                        names.sid.as_str() => sid,
-                    ])?
+                (Some((rnd_name, rnd)), None) => session.run(ort::inputs![
+                    names.feats.as_str() => feats,
+                    names.p_len.as_str() => p_len,
+                    names.pitch.as_str() => pitch,
+                    names.pitchf.as_str() => pitchf,
+                    names.sid.as_str() => sid,
+                    rnd_name => rnd,
+                ])?,
+                (None, None) => session.run(ort::inputs![
+                    names.feats.as_str() => feats,
+                    names.p_len.as_str() => p_len,
+                    names.pitch.as_str() => pitch,
+                    names.pitchf.as_str() => pitchf,
+                    names.sid.as_str() => sid,
+                ])?,
+                (None, Some(_)) => {
+                    bail!("RVC streaming warmup requires the export's 'rnd' input")
                 }
             };
             debug!(
@@ -1087,12 +1118,27 @@ impl RvcModelSession {
             .as_ref()
             .ok_or_else(|| anyhow!("RVC IoBinding requires a fixed-shape profile"))?;
         let feats_shape = profile.fixed_input_dims(&self.io_names.feats)?;
-        let frame_len = feats_shape
+        let pitch_shape = profile.fixed_input_dims(&self.io_names.pitch)?;
+        let frame_len = pitch_shape
             .get(1)
             .copied()
-            .ok_or_else(|| anyhow!("TensorRT RVC feats profile must be rank-3"))?;
-        let pitch_shape = vec![1usize, frame_len];
+            .ok_or_else(|| anyhow!("TensorRT RVC pitch profile must be rank-2"))?;
         let output_shape = i64_shape_to_usize(output_shape, "rvc output")?;
+        // Streaming exports add the NSF noise/phase I/O. Its output-sample length
+        // comes from the profile's `nsf_noise` `[1, audio_len, 1]` entry (added
+        // only when the model is a streaming export and the run mode supports it),
+        // so the binding buffers agree with the profiled shapes. Only the
+        // pinned-CPU IoBinding binds streaming I/O today.
+        let stream_audio_len =
+            match self.io_names.nsf_noise.as_deref() {
+                Some(nsf_name) => {
+                    let dims = profile.fixed_input_dims(nsf_name)?;
+                    Some(*dims.get(1).ok_or_else(|| {
+                        anyhow!("TensorRT RVC 'nsf_noise' profile must be rank-3")
+                    })?)
+                }
+                None => None,
+            };
         let binding = match self.tensor_rt_run_mode {
             TensorRtRunMode::PinnedCpu => {
                 RvcTensorRtBinding::Pinned(RvcTensorRtPinnedBinding::new(
@@ -1100,12 +1146,13 @@ impl RvcModelSession {
                         .as_ref()
                         .ok_or_else(|| anyhow!("RVC ORT session is not initialized"))?,
                     feats_shape,
-                    &pitch_shape,
+                    pitch_shape,
                     &output_shape,
                     frame_len as i64,
                     speaker_id,
                     profile.gpu_device_id,
                     &self.io_names,
+                    stream_audio_len,
                 )?)
             }
             TensorRtRunMode::DeviceIo | TensorRtRunMode::CudaGraph => {
@@ -1116,7 +1163,7 @@ impl RvcModelSession {
                 let mut binding = RvcTensorRtGraphBinding::new(
                     session,
                     feats_shape,
-                    &pitch_shape,
+                    pitch_shape,
                     &output_shape,
                     frame_len as i64,
                     speaker_id,
@@ -1132,13 +1179,15 @@ impl RvcModelSession {
             }
         };
         info!(
-            "GPU IoBinding enabled backend={} model_role={} mode={} cuda_graph={} device_io={} inputs=feats:{} output=audio output_shape={} host_input_memory=CUDA_PINNED/CPUInput host_output_memory=CUDA_PINNED/CPUOutput bound_input_memory={} bound_output_memory={}",
+            "GPU IoBinding enabled backend={} model_role={} mode={} cuda_graph={} device_io={} inputs=feats:{},pitch:{},pitchf:{},p_len:1,sid:1 output=audio output_shape={} host_input_memory=CUDA_PINNED/CPUInput host_output_memory=CUDA_PINNED/CPUOutput bound_input_memory={} bound_output_memory={}",
             self.provider.label(),
             ModelRole::Rvc.label(),
             self.tensor_rt_run_mode.label(),
             self.tensor_rt_run_mode.cuda_graph(),
             self.tensor_rt_run_mode.device_io(),
             format_usize_shape(feats_shape),
+            format_usize_shape(pitch_shape),
+            format_usize_shape(pitch_shape),
             format_usize_shape(&output_shape),
             self.tensor_rt_run_mode.bound_input_memory(),
             self.tensor_rt_run_mode.bound_output_memory()
@@ -1157,6 +1206,12 @@ impl RvcModelSession {
         if self.provider != Provider::Cpu {
             return Ok(());
         }
+        // Streaming exports have extra inputs (nsf_noise) and an extra output
+        // (phase_out) this output-only binding does not model; keep them on the
+        // plain session-run path so all I/O is bound by name each call.
+        if self.io_names.phase_in.is_some() {
+            return Ok(());
+        }
         let session = self
             .session
             .as_ref()
@@ -1169,9 +1224,11 @@ impl RvcModelSession {
             self.io_names.audio.as_str(),
         )?;
         info!(
-            "CPU output IoBinding enabled model_role={} inputs=feats:{} output=audio output_shape={}",
+            "CPU output IoBinding enabled model_role={} inputs=feats:{},pitch:{},pitchf:{} output=audio output_shape={}",
             ModelRole::Rvc.label(),
             format_usize_shape(feats_shape),
+            format_usize_shape(pitch_shape),
+            format_usize_shape(pitch_shape),
             format_usize_shape(output_shape)
         );
         self.cpu_output_binding = Some(binding);
@@ -1189,8 +1246,24 @@ impl RvcModelSession {
         pitch: &[i64],
         pitchf: &[f32],
         speaker_id: i64,
+        // Latent noise for `rnd`-input models, produced backend-neutrally by the
+        // rolling CPU state; `None` when the model samples its own noise. Each
+        // backend below only binds this slice.
+        rnd: Option<&[f32]>,
+        // Streaming-export NSF source noise `[1, audio_len, 1]` and window-start
+        // NSF phase. `None` for conventional exports. Consumed by the dynamic-shape
+        // session-run path and the native TensorRT path; the ORT fixed-shape
+        // IoBinding paths reject streaming at load.
+        nsf_noise: Option<&[f32]>,
+        phase_in: Option<&[f32]>,
+        // Filled (when streaming) with the model's per-sample `streaming_nsf_phase`
+        // output, from which the caller picks the next chunk's `phase_in`.
+        phase_out: Option<&mut Vec<f32>>,
         out: &mut Vec<f32>,
     ) -> Result<()> {
+        // Streaming NSF noise/phase I/O is bound by the dynamic-shape session-run
+        // path, the native engine, and the pinned-CPU IoBinding; only the
+        // CUDA-graph IoBinding still rejects it (inside `infer_with_binding`).
         let feats_shape_usize = i64_shape_to_usize(feats_shape, "feats")?;
         validate_tensorrt_input_shape(
             self.provider,
@@ -1199,39 +1272,28 @@ impl RvcModelSession {
             &feats_shape_usize,
         )?;
         let pitch_shape = [1usize, frame_len];
-        if self.io_names.has_pitch {
-            let pitch_name = self.io_names.pitch.as_deref().unwrap();
-            let pitchf_name = self.io_names.pitchf.as_deref().unwrap();
-            validate_tensorrt_input_shape(
-                self.provider,
-                self.tensor_rt_profile.as_ref(),
-                pitch_name,
-                &pitch_shape,
-            )?;
-            validate_tensorrt_input_shape(
-                self.provider,
-                self.tensor_rt_profile.as_ref(),
-                pitchf_name,
-                &pitch_shape,
-            )?;
-            if pitch.len() != frame_len || pitchf.len() != frame_len {
-                bail!(
-                    "RVC pitch length mismatch for F0-enabled model: pitch={}, pitchf={}, expected={}",
-                    pitch.len(),
-                    pitchf.len(),
-                    frame_len
-                );
-            }
-        } else {
-            if !pitch.is_empty() || !pitchf.is_empty() {
-                bail!("pitch inputs must be empty for F0-disabled model");
-            }
-        }
+        validate_tensorrt_input_shape(
+            self.provider,
+            self.tensor_rt_profile.as_ref(),
+            self.io_names.pitch.as_str(),
+            &pitch_shape,
+        )?;
+        validate_tensorrt_input_shape(
+            self.provider,
+            self.tensor_rt_profile.as_ref(),
+            self.io_names.pitchf.as_str(),
+            &pitch_shape,
+        )?;
         if let Some(native) = self.native_rvc.as_mut() {
             // The native TensorRT FFI still returns an owned Vec; copy it into the
             // caller buffer so the reuse contract holds for the ORT paths below.
             // Refactoring the native shim to write in place is out of scope here.
-            let converted = native.infer(feats, pitch, pitchf, speaker_id)?;
+            // Streaming exports pass their NSF noise/phase here too (the engine
+            // binds them when built with the streaming profile) and read back the
+            // per-sample phase output for the next window's `phase_in`.
+            let converted = native.infer(
+                feats, pitch, pitchf, speaker_id, rnd, nsf_noise, phase_in, phase_out,
+            )?;
             out.clear();
             out.extend_from_slice(&converted);
             return Ok(());
@@ -1239,8 +1301,17 @@ impl RvcModelSession {
         #[cfg(feature = "ort")]
         {
             if self.tensor_rt_binding.is_some() {
-                return self.infer_with_binding(feats, frame_len, pitch, pitchf, speaker_id, out);
+                // The pinned-CPU IoBinding binds streaming NSF noise/phase I/O; the
+                // CUDA-graph IoBinding does not (it rejects streaming inside
+                // `infer_with_binding`).
+                return self.infer_with_binding(
+                    feats, frame_len, pitch, pitchf, speaker_id, rnd, nsf_noise, phase_in,
+                    phase_out, out,
+                );
             }
+            // The CPU output-binding fast path binds a fixed input set; it is never
+            // enabled for streaming exports (see `enable_cpu_output_binding`), so
+            // streaming always takes the session-run path below.
             if self.provider == Provider::Cpu
                 && self
                     .cpu_output_binding
@@ -1256,6 +1327,7 @@ impl RvcModelSession {
                     pitchf,
                     speaker_id,
                     &pitch_shape,
+                    rnd,
                     out,
                 );
             }
@@ -1268,11 +1340,18 @@ impl RvcModelSession {
                 pitchf,
                 speaker_id,
                 &pitch_shape,
+                rnd,
+                nsf_noise,
+                phase_in,
+                phase_out,
                 out,
             )
         }
         #[cfg(not(feature = "ort"))]
         {
+            // `rnd`/streaming inputs are consumed only by the ORT/native paths
+            // above; in the native build with no ORT they are referenced there.
+            let _ = (rnd, nsf_noise, phase_in, phase_out);
             let _ = out;
             bail!("RVC session inference requires the `ort` feature; this build supports native TensorRT only")
         }
@@ -1292,74 +1371,95 @@ impl RvcModelSession {
         pitchf: &[f32],
         speaker_id: i64,
         pitch_shape: &[usize; 2],
+        rnd: Option<&[f32]>,
+        nsf_noise: Option<&[f32]>,
+        phase_in: Option<&[f32]>,
+        phase_out: Option<&mut Vec<f32>>,
         out: &mut Vec<f32>,
     ) -> Result<()> {
         let p_len_value = [frame_len as i64];
         let sid_value = [speaker_id];
-        // Refresh latent noise first (a self-disjoint mutable borrow of `rnd`),
-        // then borrow the scratch immutably alongside the session below.
-        let rnd_shape = match self.rnd.as_mut() {
-            Some(state) => Some(state.refresh(frame_len)?),
-            None => None,
-        };
+        let phase_value = phase_in.unwrap_or(&[0.0]);
         let feats = TensorRef::from_array_view((feats_shape, feats))?;
         let p_len = TensorRef::from_array_view(([1usize], p_len_value.as_slice()))?;
+        let pitch = TensorRef::from_array_view((*pitch_shape, pitch))?;
+        let pitchf = TensorRef::from_array_view((*pitch_shape, pitchf))?;
         let sid = TensorRef::from_array_view(([1usize], sid_value.as_slice()))?;
         let names = &self.io_names;
-        let rnd_state = self.rnd.as_ref();
+        let rnd = resolve_rnd_input(names, frame_len, rnd)?;
+        // Streaming NSF inputs: resolve name + data here (validation), build the
+        // tensor views after taking the session borrow below.
+        let nsf = resolve_optional_input(names.nsf_noise.as_deref(), nsf_noise, "nsf_noise")?;
+        let stream_audio_len = nsf.as_ref().map(|(_, data)| {
+            names
+                .stream_layout
+                .as_deref()
+                .map_or(data.len(), |s| frame_len * s.frame_hop)
+        });
+        let phase = match (names.phase_in.as_deref(), phase_in) {
+            (Some(name), Some(_)) => Some(name),
+            (Some(name), None) => {
+                bail!("RVC model requires a '{name}' input but no NSF phase was provided")
+            }
+            (None, _) => None,
+        };
         let session = self
             .session
             .as_mut()
             .ok_or_else(|| anyhow!("RVC ORT session is not initialized"))?;
-        let rnd = match (rnd_state, rnd_shape) {
-            (Some(state), Some(shape)) => Some((
-                state.name.as_str(),
-                TensorRef::from_array_view((shape, state.scratch.as_slice()))?,
+        let rnd = match rnd {
+            Some((name, shape, data)) => Some((name, TensorRef::from_array_view((shape, data))?)),
+            None => None,
+        };
+        let nsf = match nsf {
+            Some((name, data)) => Some((
+                name,
+                TensorRef::from_array_view(([1usize, data.len(), 1usize], data))?,
             )),
-            _ => None,
+            None => None,
+        };
+        let phase = match phase {
+            Some(name) => Some((
+                name,
+                TensorRef::from_array_view(([1usize, 1, names.phase_channels()], phase_value))?,
+            )),
+            None => None,
         };
         let output_shape = {
             let run_start = Instant::now();
-            // Branch on has_pitch: F0-disabled models do not have pitch/pitchf
-            // inputs in the ONNX graph, so we must not pass them to session.run.
-            let outputs = if names.has_pitch {
-                let pitch = TensorRef::from_array_view((*pitch_shape, pitch))?;
-                let pitchf = TensorRef::from_array_view((*pitch_shape, pitchf))?;
-                let pitch_name = names.pitch.as_deref().unwrap();
-                let pitchf_name = names.pitchf.as_deref().unwrap();
-                if let Some((rnd_name, rnd)) = rnd {
+            let outputs = match (rnd, nsf, phase) {
+                // Streaming export: feats/p_len/pitch/pitchf/sid + rnd + nsf_noise
+                // + phase_in (all present together).
+                (Some((rnd_name, rnd)), Some((nsf_name, nsf)), Some((phase_name, phase))) => {
                     session.run(ort::inputs![
                         names.feats.as_str() => feats,
                         names.p_len.as_str() => p_len,
-                        pitch_name => pitch,
-                        pitchf_name => pitchf,
+                        names.pitch.as_str() => pitch,
+                        names.pitchf.as_str() => pitchf,
                         names.sid.as_str() => sid,
                         rnd_name => rnd,
-                    ])?
-                } else {
-                    session.run(ort::inputs![
-                        names.feats.as_str() => feats,
-                        names.p_len.as_str() => p_len,
-                        pitch_name => pitch,
-                        pitchf_name => pitchf,
-                        names.sid.as_str() => sid,
+                        nsf_name => nsf,
+                        phase_name => phase,
                     ])?
                 }
-            } else {
-                if let Some((rnd_name, rnd)) = rnd {
-                    session.run(ort::inputs![
-                        names.feats.as_str() => feats,
-                        names.p_len.as_str() => p_len,
-                        names.sid.as_str() => sid,
-                        rnd_name => rnd,
-                    ])?
-                } else {
-                    session.run(ort::inputs![
-                        names.feats.as_str() => feats,
-                        names.p_len.as_str() => p_len,
-                        names.sid.as_str() => sid,
-                    ])?
-                }
+                // Conventional `rnd`-input export.
+                (Some((rnd_name, rnd)), None, None) => session.run(ort::inputs![
+                    names.feats.as_str() => feats,
+                    names.p_len.as_str() => p_len,
+                    names.pitch.as_str() => pitch,
+                    names.pitchf.as_str() => pitchf,
+                    names.sid.as_str() => sid,
+                    rnd_name => rnd,
+                ])?,
+                // Model samples its own noise.
+                (None, None, None) => session.run(ort::inputs![
+                    names.feats.as_str() => feats,
+                    names.p_len.as_str() => p_len,
+                    names.pitch.as_str() => pitch,
+                    names.pitchf.as_str() => pitchf,
+                    names.sid.as_str() => sid,
+                ])?,
+                _ => bail!("inconsistent RVC streaming inputs (rnd/nsf_noise/phase_in)"),
             };
             debug!(
                 "rvc session.run backend={} feats_shape={} pitch_shape={} elapsed_us={}",
@@ -1368,6 +1468,24 @@ impl RvcModelSession {
                 format_usize_shape(pitch_shape),
                 run_start.elapsed().as_micros()
             );
+            // Streaming exports emit the per-sample `streaming_nsf_phase`; copy it
+            // into the caller's buffer so it can select the next window's
+            // `phase_in`. Absent/unrequested for conventional exports.
+            if let Some(phase_out) = phase_out {
+                phase_out.clear();
+                if let Some(phase_out_name) = names.per_sample_phase_out() {
+                    let value = outputs
+                        .get(phase_out_name)
+                        .ok_or_else(|| anyhow!("RVC phase output '{phase_out_name}' not found"))?;
+                    let (shape, data) = value.try_extract_tensor::<f32>()?;
+                    let audio_len =
+                        stream_audio_len.context("RVC phase output requires NSF noise")?;
+                    if shape.as_ref() != [1, audio_len as i64, names.phase_channels() as i64] {
+                        bail!("RVC phase output '{phase_out_name}' must be [1, {audio_len}, {}], got {shape}", names.phase_channels());
+                    }
+                    phase_out.extend_from_slice(data);
+                }
+            }
             let value = outputs
                 .get(names.audio.as_str())
                 .ok_or_else(|| anyhow!("RVC output 'audio' not found"))?;
@@ -1395,22 +1513,19 @@ impl RvcModelSession {
         pitchf: &[f32],
         speaker_id: i64,
         pitch_shape: &[usize; 2],
+        rnd: Option<&[f32]>,
         out: &mut Vec<f32>,
     ) -> Result<()> {
         let p_len_value = [frame_len as i64];
         let sid_value = [speaker_id];
-        // Refresh latent noise first (self-disjoint mutable borrow of `rnd`),
-        // then bind the scratch alongside the other inputs below.
-        let rnd_shape = match self.rnd.as_mut() {
-            Some(state) => Some(state.refresh(frame_len)?),
-            None => None,
-        };
         let feats = TensorRef::from_array_view((feats_shape, feats))?;
         let p_len = TensorRef::from_array_view(([1usize], p_len_value.as_slice()))?;
+        let pitch = TensorRef::from_array_view((*pitch_shape, pitch))?;
+        let pitchf = TensorRef::from_array_view((*pitch_shape, pitchf))?;
         let sid = TensorRef::from_array_view(([1usize], sid_value.as_slice()))?;
         let provider = self.provider;
         let names = &self.io_names;
-        let rnd_state = self.rnd.as_ref();
+        let rnd = resolve_rnd_input(names, frame_len, rnd)?;
         let session = self
             .session
             .as_mut()
@@ -1419,12 +1534,9 @@ impl RvcModelSession {
             .cpu_output_binding
             .as_mut()
             .ok_or_else(|| anyhow!("CPU RVC output IoBinding is not initialized"))?;
-        let rnd = match (rnd_state, rnd_shape) {
-            (Some(state), Some(shape)) => Some((
-                state.name.as_str(),
-                TensorRef::from_array_view((shape, state.scratch.as_slice()))?,
-            )),
-            _ => None,
+        let rnd = match rnd {
+            Some((name, shape, data)) => Some((name, TensorRef::from_array_view((shape, data))?)),
+            None => None,
         };
         let run_start = Instant::now();
         // IoBinding retains bound input OrtValues after the run. These TensorRefs
@@ -1439,20 +1551,14 @@ impl RvcModelSession {
                 .binding
                 .bind_input(names.p_len.as_str(), &p_len)
                 .context("failed to bind CPU RVC input 'p_len'")?;
-            // Only bind pitch/pitchf when the model has F0 inputs; F0-disabled
-            // models do not have these tensors in the graph.
-            if names.has_pitch {
-                let pitch = TensorRef::from_array_view((*pitch_shape, pitch))?;
-                let pitchf = TensorRef::from_array_view((*pitch_shape, pitchf))?;
-                binding
-                    .binding
-                    .bind_input(names.pitch.as_deref().unwrap(), &pitch)
-                    .context("failed to bind CPU RVC input 'pitch'")?;
-                binding
-                    .binding
-                    .bind_input(names.pitchf.as_deref().unwrap(), &pitchf)
-                    .context("failed to bind CPU RVC input 'pitchf'")?;
-            }
+            binding
+                .binding
+                .bind_input(names.pitch.as_str(), &pitch)
+                .context("failed to bind CPU RVC input 'pitch'")?;
+            binding
+                .binding
+                .bind_input(names.pitchf.as_str(), &pitchf)
+                .context("failed to bind CPU RVC input 'pitchf'")?;
             binding
                 .binding
                 .bind_input(names.sid.as_str(), &sid)
@@ -1494,7 +1600,11 @@ impl RvcModelSession {
         Ok(())
     }
 
+    // Inputs mirror the ONNX RVC contract (feats/pitch/pitchf/sid/rnd, plus the
+    // streaming NSF noise/phase I/O) and the reused output buffer; an ad-hoc
+    // struct would only obscure that contract.
     #[cfg(feature = "ort")]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn infer_with_binding(
         &mut self,
         feats: &[f32],
@@ -1502,8 +1612,20 @@ impl RvcModelSession {
         pitch: &[i64],
         pitchf: &[f32],
         speaker_id: i64,
+        rnd: Option<&[f32]>,
+        // Streaming-export NSF source noise `[1, audio_len, 1]` and window-start
+        // phase; bound by the pinned-CPU path, rejected by the CUDA-graph path.
+        nsf_noise: Option<&[f32]>,
+        phase_in: Option<&[f32]>,
+        // Filled (when streaming) with the model's per-sample `streaming_nsf_phase`
+        // output for the caller to pick the next chunk's `phase_in`.
+        phase_out: Option<&mut Vec<f32>>,
         out: &mut Vec<f32>,
     ) -> Result<()> {
+        // Resolve the caller-supplied noise window (name/shape validation) before
+        // borrowing the binding/session below; the model's `rnd` channel count
+        // lives in `io_names`.
+        let rnd = resolve_rnd_input(&self.io_names, frame_len, rnd)?;
         let binding = self
             .tensor_rt_binding
             .as_mut()
@@ -1512,52 +1634,70 @@ impl RvcModelSession {
             .session
             .as_mut()
             .ok_or_else(|| anyhow!("RVC ORT session is not initialized"))?;
-        let mut rnd_state = self.rnd.as_mut();
         match binding {
             RvcTensorRtBinding::Pinned(binding) => {
                 copy_f32_tensor(&mut binding.feats, feats, "feats")?;
-                if let (Some(pitch_tensor), Some(pitchf_tensor)) =
-                    (binding.pitch.as_mut(), binding.pitchf.as_mut())
-                {
-                    copy_i64_tensor(pitch_tensor, pitch, "pitch")?;
-                    copy_f32_tensor(pitchf_tensor, pitchf, "pitchf")?;
-                }
+                copy_i64_tensor(&mut binding.pitch, pitch, "pitch")?;
+                copy_f32_tensor(&mut binding.pitchf, pitchf, "pitchf")?;
                 binding.bind_fixed_scalars_if_changed(frame_len as i64, speaker_id)?;
                 binding
                     .binding
                     .bind_input(binding.names.feats.as_str(), &binding.feats)
                     .context("failed to bind TensorRT RVC input 'feats'")?;
-                if let (Some(pitch_tensor), Some(pitchf_tensor)) =
-                    (binding.pitch.as_ref(), binding.pitchf.as_ref())
-                {
-                    binding
-                        .binding
-                        .bind_input(binding.names.pitch.as_deref().unwrap(), pitch_tensor)
-                        .context("failed to bind TensorRT RVC input 'pitch'")?;
-                    binding
-                        .binding
-                        .bind_input(binding.names.pitchf.as_deref().unwrap(), pitchf_tensor)
-                        .context("failed to bind TensorRT RVC input 'pitchf'")?;
-                }
-                // Latent noise: stage fresh N(0,1) into the pinned buffer and
-                // re-bind it (the pinned path copies inputs at bind time).
+                binding
+                    .binding
+                    .bind_input(binding.names.pitch.as_str(), &binding.pitch)
+                    .context("failed to bind TensorRT RVC input 'pitch'")?;
+                binding
+                    .binding
+                    .bind_input(binding.names.pitchf.as_str(), &binding.pitchf)
+                    .context("failed to bind TensorRT RVC input 'pitchf'")?;
+                // Latent noise: stage the caller-supplied N(0,1) window into the
+                // pinned buffer and re-bind it (the pinned path copies inputs at
+                // bind time). The buffer exists iff the model takes `rnd`, which is
+                // exactly when `resolve_rnd_input` returned `Some`.
                 if let Some(rnd_tensor) = binding.rnd.as_mut() {
-                    let rnd_name = binding
-                        .names
-                        .rnd
-                        .as_ref()
-                        .ok_or_else(|| anyhow!("RVC rnd tensor without a resolved name"))?
-                        .name
-                        .as_str();
-                    let state = rnd_state
-                        .take()
-                        .ok_or_else(|| anyhow!("RVC rnd noise generator is not initialized"))?;
-                    state.refresh(frame_len)?;
-                    copy_f32_tensor(rnd_tensor, &state.scratch, "rnd")?;
+                    let (rnd_name, _shape, rnd_data) = rnd.ok_or_else(|| {
+                        anyhow!("RVC model has an 'rnd' input but no noise was provided")
+                    })?;
+                    copy_f32_tensor(rnd_tensor, rnd_data, "rnd")?;
                     binding
                         .binding
                         .bind_input(rnd_name, rnd_tensor)
                         .context("failed to bind TensorRT RVC input 'rnd'")?;
+                }
+                // Streaming NSF source noise + window-start phase: stage into the
+                // pinned input buffers and re-bind (the pinned path copies inputs
+                // at bind time). Both buffers exist iff the model is a streaming
+                // export; the per-sample phase output stays bound from construction.
+                if let Some(nsf_tensor) = binding.nsf_noise.as_mut() {
+                    let nsf_data = nsf_noise.ok_or_else(|| {
+                        anyhow!(
+                            "RVC streaming model has an 'nsf_noise' input but none was provided"
+                        )
+                    })?;
+                    let nsf_name = binding.names.nsf_noise.as_deref().ok_or_else(|| {
+                        anyhow!("RVC streaming binding is missing its 'nsf_noise' input name")
+                    })?;
+                    copy_f32_tensor(nsf_tensor, nsf_data, "nsf_noise")?;
+                    binding
+                        .binding
+                        .bind_input(nsf_name, nsf_tensor)
+                        .context("failed to bind TensorRT RVC input 'nsf_noise'")?;
+                }
+                if let Some(phase_tensor) = binding.phase_in.as_mut() {
+                    let phase_name = binding.names.phase_in.as_deref().ok_or_else(|| {
+                        anyhow!("RVC streaming binding is missing its 'phase_in' input name")
+                    })?;
+                    copy_f32_tensor(
+                        phase_tensor,
+                        phase_in.context("missing phase_in")?,
+                        "phase_in",
+                    )?;
+                    binding
+                        .binding
+                        .bind_input(phase_name, phase_tensor)
+                        .context("failed to bind TensorRT RVC input 'phase_in'")?;
                 }
                 let run_start = Instant::now();
                 let _outputs = session.run_binding(&binding.binding)?;
@@ -1565,6 +1705,16 @@ impl RvcModelSession {
                     .binding
                     .synchronize_outputs()
                     .context("failed to synchronize TensorRT RVC bound output")?;
+                // Streaming: read back the per-sample `streaming_nsf_phase` so the
+                // caller can pick the next window's `phase_in`. The output buffer
+                // exists iff the export emits it.
+                if let Some(phase_out) = phase_out {
+                    phase_out.clear();
+                    if let Some(phase_tensor) = binding.phase_out.as_ref() {
+                        let (_, data) = phase_tensor.try_extract_tensor::<f32>()?;
+                        phase_out.extend_from_slice(data);
+                    }
+                }
                 debug!(
                     "rvc session.run_binding backend={} cuda_graph=false device_io=false feats_shape={} pitch_shape={} output_shape={} elapsed_us={}",
                     self.provider.label(),
@@ -1587,31 +1737,35 @@ impl RvcModelSession {
                 Ok(())
             }
             RvcTensorRtBinding::CudaGraph(binding) => {
+                // The CUDA-graph IoBinding does not bind streaming NSF noise/phase
+                // I/O (captured-graph device addresses + no phase read-back path);
+                // such models are rejected at load, so this is a defensive guard.
+                if nsf_noise.is_some() || phase_in.is_some() {
+                    bail!("the CUDA-graph IoBinding path does not support rvc-onnx-web streaming exports");
+                }
+                let _ = phase_out;
                 let h2d_start = Instant::now();
                 copy_f32_tensor(&mut binding.host_feats, feats, "feats")?;
+                copy_i64_tensor(&mut binding.host_pitch, pitch, "pitch")?;
+                copy_f32_tensor(&mut binding.host_pitchf, pitchf, "pitchf")?;
                 copy_f32_tensor_to_device(&binding.host_feats, &mut binding.device_feats, "feats")?;
-                if let (Some(host_pitch), Some(device_pitch), Some(host_pitchf), Some(device_pitchf)) = (
-                    binding.host_pitch.as_mut(),
-                    binding.device_pitch.as_mut(),
-                    binding.host_pitchf.as_mut(),
-                    binding.device_pitchf.as_mut(),
-                ) {
-                    copy_i64_tensor(host_pitch, pitch, "pitch")?;
-                    copy_f32_tensor(host_pitchf, pitchf, "pitchf")?;
-                    copy_i64_tensor_to_device(host_pitch, device_pitch, "pitch")?;
-                    copy_f32_tensor_to_device(host_pitchf, device_pitchf, "pitchf")?;
-                }
-                // Latent noise: stage fresh N(0,1) into host_rnd, then copy into
-                // the already-bound device_rnd (its address stays stable for the
-                // captured graph; only its contents change).
+                copy_i64_tensor_to_device(&binding.host_pitch, &mut binding.device_pitch, "pitch")?;
+                copy_f32_tensor_to_device(
+                    &binding.host_pitchf,
+                    &mut binding.device_pitchf,
+                    "pitchf",
+                )?;
+                // Latent noise: stage the caller-supplied N(0,1) window into
+                // host_rnd, then copy into the already-bound device_rnd (its
+                // address stays stable for the captured graph; only its contents
+                // change). Both buffers exist iff the model takes `rnd`.
                 if let (Some(host_rnd), Some(device_rnd)) =
                     (binding.host_rnd.as_mut(), binding.device_rnd.as_mut())
                 {
-                    let state = rnd_state
-                        .take()
-                        .ok_or_else(|| anyhow!("RVC rnd noise generator is not initialized"))?;
-                    state.refresh(frame_len)?;
-                    copy_f32_tensor(host_rnd, &state.scratch, "rnd")?;
+                    let (_rnd_name, _shape, rnd_data) = rnd.ok_or_else(|| {
+                        anyhow!("RVC model has an 'rnd' input but no noise was provided")
+                    })?;
+                    copy_f32_tensor(host_rnd, rnd_data, "rnd")?;
                     copy_f32_tensor_to_device(host_rnd, device_rnd, "rnd")?;
                 }
                 binding.copy_fixed_scalars_if_changed(frame_len as i64, speaker_id)?;
@@ -1651,33 +1805,112 @@ impl RvcModelSession {
     }
 }
 
-#[cfg(feature = "ort")]
-#[cfg(all(windows, feature = "windowsml"))]
-fn windows_ml_catalog_ep_for_provider(
-    provider: Provider,
-) -> Option<crate::windows_ml::CatalogExecutionProvider> {
-    match provider {
-        Provider::WindowsMlNvTensorRtRtx => {
-            Some(crate::windows_ml::CatalogExecutionProvider::NvTensorRtRtx)
+// Preserve the physical waveform contract at session creation, including
+// already-static axes. A shared symbolic name cannot represent two sizes.
+#[cfg(all(feature = "ort", any(test, all(windows, feature = "windowsml"))))]
+fn contentvec_dimension_overrides(
+    shape: &[i64],
+    symbols: &[&str],
+    expected: &[usize],
+) -> Result<std::collections::BTreeMap<String, i64>> {
+    anyhow::ensure!(
+        shape.len() == 2 && expected.len() == 2 && symbols.len() == 2,
+        "ContentVec requires a rank-2 waveform input [batch, samples]"
+    );
+    let mut overrides = std::collections::BTreeMap::new();
+    for (axis, &size) in expected.iter().enumerate() {
+        anyhow::ensure!(size > 0, "ContentVec input dimensions must be positive");
+        let size = i64::try_from(size)?;
+        if shape[axis] >= 0 {
+            anyhow::ensure!(
+                shape[axis] == size,
+                "ContentVec static axis {axis} is {}, but this chunk/context requires {size}; reload with compatible timing or model",
+                shape[axis]
+            );
+        } else {
+            let symbol = symbols[axis];
+            anyhow::ensure!(
+                !symbol.is_empty(),
+                "ContentVec dynamic axis {axis} has no symbolic name; OpenVINO fixed shape requires named dimensions"
+            );
+            if let Some(previous) = overrides.insert(symbol.to_owned(), size) {
+                anyhow::ensure!(
+                    previous == size,
+                    "conflicting ContentVec dimension {symbol}"
+                );
+            }
         }
-        Provider::WindowsMlQnn => Some(crate::windows_ml::CatalogExecutionProvider::Qnn),
-        Provider::WindowsMlOpenVino => Some(crate::windows_ml::CatalogExecutionProvider::OpenVino),
-        Provider::WindowsMlMiGraphX => Some(crate::windows_ml::CatalogExecutionProvider::MiGraphX),
-        Provider::WindowsMlVitisAi => Some(crate::windows_ml::CatalogExecutionProvider::VitisAi),
-        _ => None,
     }
+    Ok(overrides)
+}
+
+#[cfg(all(feature = "ort", windows, feature = "windowsml"))]
+fn with_openvino_contentvec_shape(
+    mut builder: ort::session::builder::SessionBuilder,
+    path: &Path,
+    profile: Option<&TensorRtSessionProfile>,
+) -> Result<ort::session::builder::SessionBuilder> {
+    let profile =
+        profile.context("OpenVINO GPU ContentVec requires the shared input shape profile")?;
+    anyhow::ensure!(
+        matches!(profile.role, ModelRole::ContentVec),
+        "wrong ContentVec profile role"
+    );
+    // ORT exposes symbolic names that the lightweight model inspector does not
+    // retain. Probe on CPU only at load time; do not rewrite the source ONNX or
+    // introduce graph edits/cache files into the realtime processing path.
+    let probe = Session::builder()?
+        .with_intra_threads(1)
+        .map_err(|err| anyhow!(err.to_string()))?
+        .with_optimization_level(GraphOptimizationLevel::Disable)
+        .map_err(|err| anyhow!(err.to_string()))?
+        .commit_from_file(path)?;
+    anyhow::ensure!(
+        probe.inputs().len() == 1,
+        "ContentVec requires a single waveform input"
+    );
+    let input = &probe.inputs()[0];
+    let ValueType::Tensor {
+        shape,
+        dimension_symbols,
+        ..
+    } = input.dtype()
+    else {
+        bail!("ContentVec waveform input must be a tensor");
+    };
+    let expected = profile.fixed_input_dims(input.name())?;
+    let symbols = (0..shape.len())
+        .map(|axis| dimension_symbols[axis].as_str())
+        .collect::<Vec<_>>();
+    for (symbol, size) in contentvec_dimension_overrides(shape, &symbols, expected)? {
+        builder = builder
+            .with_dimension_override(symbol, size)
+            .map_err(|err| anyhow!(err.to_string()))?;
+    }
+    info!(
+        "fixed OpenVINO ContentVec input={} shape={} model={} (RVC shape unchanged)",
+        input.name(),
+        format_usize_shape(expected),
+        path.display()
+    );
+    Ok(builder)
 }
 
 #[cfg(feature = "ort")]
 #[cfg(all(windows, feature = "windowsml"))]
 fn with_windows_ml_catalog_ep(
-    builder: ort::session::builder::SessionBuilder,
+    mut builder: ort::session::builder::SessionBuilder,
+    provider: Provider,
     catalog_ep: crate::windows_ml::CatalogExecutionProvider,
+    role: ModelRole,
     path: &Path,
     tensor_rt_profile: Option<&TensorRtSessionProfile>,
+    // Skip the NvTensorRtRtx runtime cache (its on-destroy write fast-fails for
+    // rvc-onnx-web streaming engines). Only set for streaming RVC sessions.
+    disable_runtime_cache: bool,
 ) -> Result<ort::session::builder::SessionBuilder> {
     let env = ort::environment::Environment::current()?;
-    let devices = env
+    let mut devices = env
         .devices()
         .filter(|device| {
             device
@@ -1694,8 +1927,56 @@ fn with_windows_ml_catalog_ep(
             path.display()
         );
     }
+    if let Some(requested) = provider.openvino_device_type() {
+        // AppendExecutionProvider_V2 derives OpenVINO's device configuration
+        // from these hardware handles; its device_type option is not supported.
+        // Restrict every model session here, before compilation, never on the
+        // audio callback. Missing hardware must not silently select another kind.
+        let available = devices
+            .iter()
+            .map(|device| {
+                let hardware = device.hardware_device();
+                format!("{:?}:{}", hardware.ty(), hardware.id())
+            })
+            .collect::<Vec<_>>();
+        devices.retain(|device| device.hardware_device().ty() == requested);
+        if devices.is_empty() {
+            bail!(
+                "{} requested OpenVINO {requested:?}, but no matching device is available for {}; available OpenVINO devices: {}",
+                provider.label(), path.display(), available.join(", ")
+            );
+        }
+        for device in &devices {
+            let hardware = device.hardware_device();
+            info!(
+                "selected OpenVINO EP device requested={requested:?} type={:?} hardware_id={} vendor={} model={} (ORT CPU fallback remains enabled)",
+                hardware.ty(), hardware.id(), hardware.vendor().unwrap_or("unknown"), path.display()
+            );
+        }
+    }
     let ep_name = devices[0].ep()?.to_string();
     let mut options = Vec::<(String, String)>::new();
+    if catalog_ep == crate::windows_ml::CatalogExecutionProvider::OpenVino {
+        // Decide from the filtered device list, after Auto resolves its current
+        // candidate. CPU/NPU-only selections and Auto's later retries retain
+        // their original shapes. Never specialize the RVC generator here.
+        if matches!(role, ModelRole::ContentVec)
+            && devices
+                .iter()
+                .any(|device| device.hardware_device().ty() == ort::memory::DeviceType::GPU)
+        {
+            builder = with_openvino_contentvec_shape(builder, path, tensor_rt_profile)?;
+        }
+        // Keep the legacy accuracy request (ignored by some catalog EP versions),
+        // but leave GPU inference precision to the EP after listening validation.
+        // RMVPE remains on OpenVINO CPU;
+        // the RVC phase path receives no separate precision override.
+        options.push((format!("{ep_name}.precision"), "ACCURACY".to_owned()));
+        info!(
+            "using OpenVINO precision=ACCURACY without a GPU precision override for {}",
+            path.display()
+        );
+    }
     if catalog_ep == crate::windows_ml::CatalogExecutionProvider::NvTensorRtRtx {
         let profile = tensor_rt_profile.ok_or_else(|| {
             anyhow!(
@@ -1713,18 +1994,27 @@ fn with_windows_ml_catalog_ep(
         ] {
             options.push((format!("{ep_name}.{key}"), profile.profile_shapes.clone()));
         }
-        if let Ok(cache_root) = tensor_rt_cache_root() {
-            if let Ok(cache_dir) = profile.cache_dir_from_root(&cache_root) {
-                std::fs::create_dir_all(&cache_dir).with_context(|| {
-                    format!(
-                        "failed to create Windows ML NvTensorRtRtx runtime cache dir {}",
-                        cache_dir.display()
-                    )
-                })?;
-                options.push((
-                    format!("{ep_name}.nv_runtime_cache_path"),
-                    cache_dir.display().to_string(),
-                ));
+        // The TensorRT-RTX EP writes this runtime cache file when the session is
+        // destroyed. For rvc-onnx-web streaming engines that on-destroy write
+        // fast-fails the process (0xC0000409) — confirmed isolated to the EP's
+        // `trt_rtx_ep::utils::WriteFile` teardown path, independent of our
+        // IoBinding. Omitting the cache path for streaming models avoids the crash
+        // at the cost of rebuilding the engine each load. Non-streaming models keep
+        // the cache. See the streaming-export notes in docs/architecture.md.
+        if !disable_runtime_cache {
+            if let Ok(cache_root) = tensor_rt_cache_root() {
+                if let Ok(cache_dir) = profile.cache_dir_from_root(&cache_root) {
+                    std::fs::create_dir_all(&cache_dir).with_context(|| {
+                        format!(
+                            "failed to create Windows ML NvTensorRtRtx runtime cache dir {}",
+                            cache_dir.display()
+                        )
+                    })?;
+                    options.push((
+                        format!("{ep_name}.nv_runtime_cache_path"),
+                        cache_dir.display().to_string(),
+                    ));
+                }
             }
         }
     }
@@ -1760,12 +2050,126 @@ pub(super) fn load_session(
     tensor_rt_profile: Option<&TensorRtSessionProfile>,
     tensor_rt_run_mode: TensorRtRunMode,
     tensor_rt_session_purpose: TensorRtSessionPurpose,
+    // True for rvc-onnx-web streaming RVC sessions: skip the NvTensorRtRtx runtime
+    // cache whose on-destroy write fast-fails the process for those engines.
+    disable_nvtrtx_runtime_cache: bool,
 ) -> Result<Session> {
+    #[cfg(all(windows, feature = "windowsml"))]
+    if provider == Provider::WindowsMl {
+        let catalog = crate::windows_ml::try_register_best_catalog_ep()
+            .map(|ep| ep.map(crate::windows_ml::CatalogExecutionProvider::vc_provider));
+        return load_windows_ml_auto(catalog, |candidate| {
+            load_session_once(
+                path,
+                candidate,
+                role,
+                tensor_rt_profile,
+                tensor_rt_run_mode,
+                tensor_rt_session_purpose,
+                disable_nvtrtx_runtime_cache,
+            )
+        });
+    }
+    load_session_once(
+        path,
+        provider,
+        role,
+        tensor_rt_profile,
+        tensor_rt_run_mode,
+        tensor_rt_session_purpose,
+        disable_nvtrtx_runtime_cache,
+    )
+}
+
+// Retry whole session creation, not just EP registration: a ready library may
+// still reject this model during compilation. Each attempt owns a fresh builder.
+// DirectML cannot share a session with another GPU/NPU EP (ORT API 24); catalog
+// sessions retain ORT's CPU fallback instead. This policy runs only at load time.
+#[cfg(all(feature = "ort", any(test, all(windows, feature = "windowsml"))))]
+fn load_windows_ml_auto<T>(
+    catalog: Result<Option<Provider>>,
+    mut attempt: impl FnMut(Provider) -> Result<T>,
+) -> Result<T> {
+    let mut failures = Vec::new();
+    let catalog = match catalog {
+        Ok(provider) => provider,
+        Err(err) => {
+            tracing::warn!(
+                "Windows ML Auto catalog registration failed: {err:#}; trying DirectML/CPU"
+            );
+            failures.push(format!("catalog registration: {err:#}"));
+            None
+        }
+    };
+    for candidate in catalog
+        .into_iter()
+        .chain([Provider::WindowsMlDirectMl, Provider::WindowsMlCpu])
+    {
+        match attempt(candidate) {
+            Ok(session) => return Ok(session),
+            Err(err) => {
+                tracing::warn!(
+                    "Windows ML Auto {} session failed: {err:#}",
+                    candidate.label()
+                );
+                failures.push(format!("{}: {err:#}", candidate.label()));
+            }
+        }
+    }
+    bail!(
+        "Windows ML Auto could not load the model: {}",
+        failures.join("; ")
+    )
+}
+
+// The catalog OpenVINO GPU returned constant 10 Hz from RMVPE even with
+// explicit f32. OpenVINO CPU tracks pitch and improves this stage's latency in
+// the native validation; keep its threads/streams automatic, without LATENCY.
+// The unrestricted OpenVINO choice
+// can include GPU, including when selected by Windows ML Auto. Hardware-specific
+// CPU/NPU choices are unchanged. See openvino_support_model_diagnostic.
+fn provider_for_model_role(provider: Provider, role: ModelRole) -> Provider {
+    if matches!(role, ModelRole::Rmvpe)
+        && matches!(
+            provider,
+            Provider::WindowsMlOpenVino | Provider::WindowsMlOpenVinoGpu
+        )
+    {
+        Provider::WindowsMlOpenVinoCpu
+    } else {
+        provider
+    }
+}
+
+#[cfg(feature = "ort")]
+fn load_session_once(
+    path: &Path,
+    provider: Provider,
+    role: ModelRole,
+    tensor_rt_profile: Option<&TensorRtSessionProfile>,
+    tensor_rt_run_mode: TensorRtRunMode,
+    tensor_rt_session_purpose: TensorRtSessionPurpose,
+    disable_nvtrtx_runtime_cache: bool,
+) -> Result<Session> {
+    let effective_provider = provider_for_model_role(provider, role);
+    if effective_provider != provider {
+        tracing::warn!(
+            "using {} for RMVPE requested via {} to avoid OpenVINO GPU incorrect pitch output: {}",
+            effective_provider.label(),
+            provider.label(),
+            path.display()
+        );
+    }
+    let provider = effective_provider;
     // CUDA consumes the selected device ID from the fixed-shape profile.
     // Windows ML consumes the same profile only for TensorRT-RTX shape options;
     // its adapter selection remains owned by Windows ML.
     #[cfg(not(any(feature = "cuda", all(windows, feature = "windowsml"))))]
     let _ = tensor_rt_profile;
+    // Only the Windows ML NvTensorRtRtx path consumes this; reference it elsewhere
+    // so non-windowsml builds don't warn on the unused parameter.
+    #[cfg(not(all(windows, feature = "windowsml")))]
+    let _ = disable_nvtrtx_runtime_cache;
     #[cfg(feature = "cuda")]
     let gpu_device_id = tensor_rt_profile.map_or(0, |profile| profile.gpu_device_id);
     #[cfg(feature = "cuda")]
@@ -1833,74 +2237,13 @@ pub(super) fn load_session(
             }
         }
         Provider::WindowsMl => {
-            #[cfg(not(all(windows, feature = "windowsml")))]
-            {
-                bail!(
-                    "provider {} is unavailable in this build; rebuild on Windows with the `windowsml` feature for {}",
-                    provider.label(),
-                    path.display()
-                );
-            }
-            #[cfg(all(windows, feature = "windowsml"))]
-            {
-                // Auto Windows ML optimizes for "works with the platform runtime":
-                // catalog EP if present/preparable, then DirectML, then ORT's CPU fallback.
-                // Explicit windowsml-* providers below intentionally fail
-                // instead of silently changing the requested accelerator.
-                match crate::windows_ml::try_register_best_catalog_ep()? {
-                    Some(catalog_ep) => {
-                        // The NvTensorRtRtx (TensorRT-RTX) EP cannot be combined
-                        // with the DirectML EP in one session — ORT rejects it with
-                        // "DML EP can only be used with CPU EPs". With its
-                        // fixed-shape profile it covers the whole graph on its own,
-                        // so skip the DirectML fallback for it. Other catalog EPs
-                        // keep DirectML for ops they do not implement.
-                        let with_directml_fallback = catalog_ep
-                            != crate::windows_ml::CatalogExecutionProvider::NvTensorRtRtx;
-                        info!(
-                            "using Windows ML catalog EP {} ({}) for {}",
-                            catalog_ep.label(),
-                            if with_directml_fallback {
-                                "with DirectML/CPU fallback"
-                            } else {
-                                "no DirectML fallback; TensorRT-RTX covers the full graph"
-                            },
-                            path.display()
-                        );
-                        builder = with_windows_ml_catalog_ep(
-                            builder,
-                            catalog_ep,
-                            path,
-                            tensor_rt_profile,
-                        )?;
-                        if with_directml_fallback {
-                            builder = builder
-                                .with_execution_providers([ep::DirectML::default().build()])
-                                .map_err(|err| {
-                                    anyhow!(
-                                        "failed to configure Windows ML DirectML fallback EP: {err}"
-                                    )
-                                })?;
-                        }
-                    }
-                    None => {
-                        info!(
-                            "no usable Windows ML catalog EP found; using DirectML/CPU fallback for {}",
-                            path.display()
-                        );
-                        builder = builder
-                            .with_execution_providers([ep::DirectML::default().build()])
-                            .map_err(|err| {
-                                anyhow!(
-                                    "failed to configure Windows ML DirectML/CPU fallback EP: {err}"
-                                )
-                            })?;
-                    }
-                }
-            }
+            bail!("Windows ML Auto must use the session retry path");
         }
         Provider::WindowsMlNvTensorRtRtx
         | Provider::WindowsMlOpenVino
+        | Provider::WindowsMlOpenVinoCpu
+        | Provider::WindowsMlOpenVinoGpu
+        | Provider::WindowsMlOpenVinoNpu
         | Provider::WindowsMlQnn
         | Provider::WindowsMlMiGraphX
         | Provider::WindowsMlVitisAi => {
@@ -1914,7 +2257,7 @@ pub(super) fn load_session(
             }
             #[cfg(all(windows, feature = "windowsml"))]
             {
-                let catalog_ep = windows_ml_catalog_ep_for_provider(provider).ok_or_else(|| {
+                let catalog_ep = provider.catalog_ep().ok_or_else(|| {
                     anyhow!(
                         "provider {} has no Windows ML catalog EP mapping for {}",
                         provider.label(),
@@ -1929,7 +2272,15 @@ pub(super) fn load_session(
                         path.display()
                     );
                 }
-                builder = with_windows_ml_catalog_ep(builder, catalog_ep, path, tensor_rt_profile)?;
+                builder = with_windows_ml_catalog_ep(
+                    builder,
+                    provider,
+                    catalog_ep,
+                    role,
+                    path,
+                    tensor_rt_profile,
+                    disable_nvtrtx_runtime_cache,
+                )?;
             }
         }
         Provider::WindowsMlDirectMl => {
@@ -2034,5 +2385,162 @@ pub(super) fn describe_value_type(value_type: &ValueType) -> String {
     match value_type {
         ValueType::Tensor { ty, shape, .. } => format!("{ty:?} {shape}"),
         other => format!("{other:?}"),
+    }
+}
+
+#[cfg(all(test, feature = "ort"))]
+mod windows_ml_auto_tests {
+    use super::*;
+
+    #[test]
+    fn openvino_role_policy_preserves_explicit_devices_and_other_backends() {
+        for provider in [
+            Provider::Cpu,
+            Provider::Cuda,
+            Provider::TensorRt,
+            Provider::WindowsMl,
+            Provider::WindowsMlCpu,
+            Provider::WindowsMlDirectMl,
+            Provider::WindowsMlOpenVinoCpu,
+            Provider::WindowsMlOpenVinoNpu,
+            Provider::WindowsMlNvTensorRtRtx,
+            Provider::WindowsMlQnn,
+        ] {
+            for role in [ModelRole::ContentVec, ModelRole::Rmvpe, ModelRole::Rvc] {
+                assert_eq!(provider_for_model_role(provider, role), provider);
+            }
+        }
+        for provider in [Provider::WindowsMlOpenVino, Provider::WindowsMlOpenVinoGpu] {
+            assert_eq!(
+                provider_for_model_role(provider, ModelRole::Rmvpe),
+                Provider::WindowsMlOpenVinoCpu
+            );
+            assert_eq!(
+                provider_for_model_role(provider, ModelRole::ContentVec),
+                provider
+            );
+            assert_eq!(provider_for_model_role(provider, ModelRole::Rvc), provider);
+        }
+    }
+
+    #[test]
+    fn openvino_auto_role_mapping_applies_to_each_actual_attempt() {
+        let mut roles = Vec::new();
+        let selected = load_windows_ml_auto(Ok(Some(Provider::WindowsMlOpenVino)), |candidate| {
+            let actual = provider_for_model_role(candidate, ModelRole::Rmvpe);
+            roles.push(actual);
+            if actual == Provider::WindowsMlOpenVinoCpu {
+                bail!("CPU EP compilation failed");
+            }
+            Ok(actual)
+        })
+        .unwrap();
+        assert_eq!(selected, Provider::WindowsMlDirectMl);
+        assert_eq!(
+            roles,
+            [Provider::WindowsMlOpenVinoCpu, Provider::WindowsMlDirectMl]
+        );
+    }
+
+    #[test]
+    fn openvino_contentvec_shape_rejects_incompatible_model_metadata() {
+        assert!(contentvec_dimension_overrides(&[1, 320], &["", ""], &[1, 640]).is_err());
+        assert!(contentvec_dimension_overrides(&[1, -1], &["", ""], &[1, 640]).is_err());
+        assert!(contentvec_dimension_overrides(&[-1, -1], &["same", "same"], &[1, 640]).is_err());
+        assert!(contentvec_dimension_overrides(&[1, -1, 1], &["", "time", ""], &[1, 640]).is_err());
+        assert!(contentvec_dimension_overrides(&[1, -1], &["", "time"], &[1, 0]).is_err());
+        let fixed = contentvec_dimension_overrides(&[1, 640], &["", ""], &[1, 640]).unwrap();
+        assert!(fixed.is_empty());
+        for samples in [3840, 4480, 11520, 35520] {
+            let dims =
+                contentvec_dimension_overrides(&[1, -1], &["", "time"], &[1, samples]).unwrap();
+            assert_eq!(dims["time"], samples as i64);
+        }
+    }
+
+    #[test]
+    fn windows_ml_auto_stops_after_first_success_for_each_catalog_ep() {
+        for catalog in [
+            Provider::WindowsMlOpenVino,
+            Provider::WindowsMlMiGraphX,
+            Provider::WindowsMlVitisAi,
+            Provider::WindowsMlNvTensorRtRtx,
+            Provider::WindowsMlQnn,
+        ] {
+            let mut calls = Vec::new();
+            let selected = load_windows_ml_auto(Ok(Some(catalog)), |candidate| {
+                calls.push(candidate);
+                Ok(candidate)
+            })
+            .unwrap();
+            assert_eq!(selected, catalog);
+            // A successful catalog session must never append DirectML.
+            assert_eq!(calls, [catalog]);
+        }
+    }
+
+    #[test]
+    fn windows_ml_auto_retries_failed_model_commit_with_directml_then_cpu() {
+        for successful in [Provider::WindowsMlDirectMl, Provider::WindowsMlCpu] {
+            let mut calls = Vec::new();
+            let selected =
+                load_windows_ml_auto(Ok(Some(Provider::WindowsMlMiGraphX)), |candidate| {
+                    calls.push(candidate);
+                    if candidate == successful {
+                        Ok(candidate)
+                    } else {
+                        bail!("model compilation failed")
+                    }
+                })
+                .unwrap();
+            assert_eq!(selected, successful);
+            let expected = if successful == Provider::WindowsMlDirectMl {
+                vec![Provider::WindowsMlMiGraphX, Provider::WindowsMlDirectMl]
+            } else {
+                vec![
+                    Provider::WindowsMlMiGraphX,
+                    Provider::WindowsMlDirectMl,
+                    Provider::WindowsMlCpu,
+                ]
+            };
+            assert_eq!(calls, expected);
+        }
+    }
+
+    #[test]
+    fn windows_ml_auto_handles_missing_or_broken_catalog() {
+        for catalog in [Ok(None), Err(anyhow!("catalog unavailable"))] {
+            let mut calls = Vec::new();
+            let selected = load_windows_ml_auto(catalog, |candidate| {
+                calls.push(candidate);
+                Ok(candidate)
+            })
+            .unwrap();
+            assert_eq!(selected, Provider::WindowsMlDirectMl);
+            assert_eq!(calls, [Provider::WindowsMlDirectMl]);
+        }
+    }
+
+    #[test]
+    fn windows_ml_auto_reports_all_failures() {
+        let error =
+            load_windows_ml_auto::<()>(Ok(Some(Provider::WindowsMlOpenVino)), |candidate| {
+                Err(anyhow!("{} model commit rejected", candidate.label()))
+            })
+            .unwrap_err()
+            .to_string();
+        for provider in [
+            Provider::WindowsMlOpenVino,
+            Provider::WindowsMlDirectMl,
+            Provider::WindowsMlCpu,
+        ] {
+            assert!(error.contains(&format!("{} model commit rejected", provider.label())));
+        }
+        let error = load_windows_ml_auto::<()>(Err(anyhow!("catalog unavailable")), |_| {
+            Err(anyhow!("session failed"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("catalog unavailable"));
     }
 }

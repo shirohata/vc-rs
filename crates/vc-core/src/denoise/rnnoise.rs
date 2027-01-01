@@ -50,9 +50,12 @@ impl FrameDenoiser for RnnoiseFrameProcessor {
     }
 
     fn output_delay_frames(&self) -> usize {
-        // RNNoise is sample-aligned: its output frame corresponds to the input
-        // frame, with no overlap-add reconstruction delay.
-        0
+        // nnnoiseless analyzes [previous frame, current frame], emits the first
+        // half in frame_synthesis(), and stores the second half for overlap-add.
+        // Silent warmup initializes that history but cannot remove the ongoing
+        // one-frame content delay. This is reported, not primed a second time;
+        // keep finite-tail trimming and the impulse regression aligned with it.
+        1
     }
 
     fn process_frame(&mut self, input: &[f32], output: &mut [f32]) -> Result<()> {
@@ -113,6 +116,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reconstruction_impulse_confirms_one_frame_content_delay() {
+        let frame = DenoiseState::FRAME_SIZE;
+        let impulse_position = frame / 2;
+        let mut processor = RnnoiseFrameProcessor::new();
+        let mut input = vec![0.0; frame];
+        input[impulse_position] = 0.8;
+        let mut output = vec![0.0; frame * 4];
+        for (index, chunk) in output.chunks_mut(frame).enumerate() {
+            processor.process_frame(&input, chunk).unwrap();
+            if index == 0 {
+                input.fill(0.0);
+            }
+        }
+        let peak = output
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+            .unwrap()
+            .0;
+        assert_eq!(peak, impulse_position + frame);
+        assert_eq!(processor.output_delay_frames(), 1);
+
+        let mut adapter = RnnoiseDenoiser::new(48_000).unwrap();
+        let mut delayed = vec![0.0; frame * 8];
+        delayed[impulse_position] = 0.8;
+        adapter.process_in_place(&mut delayed).unwrap();
+        let peak = delayed
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+            .unwrap()
+            .0;
+        assert_eq!(peak, impulse_position + adapter.latency_samples());
+    }
+
+    #[test]
     fn streaming_calls_preserve_length_at_common_rates() {
         for rate in [44_100, 48_000, 96_000] {
             let mut denoiser = RnnoiseDenoiser::new(rate).unwrap();
@@ -133,6 +172,28 @@ mod tests {
                 let output = RnnoiseDenoiser::process_finite(&input, rate).unwrap();
                 assert_eq!(output.len(), input.len());
                 assert!(output.iter().all(|x| x.is_finite()));
+            }
+        }
+    }
+
+    #[test]
+    fn finite_three_seconds_at_11025_hz_does_not_underrun() {
+        let rate = 11_025;
+        for voiced in [false, true] {
+            let input: Vec<f32> = (0..rate as usize * 3)
+                .map(|i| {
+                    if voiced {
+                        0.3 * (i as f32 * 0.04).sin()
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let output = RnnoiseDenoiser::process_finite(&input, rate).unwrap();
+            assert_eq!(output.len(), input.len());
+            assert!(output.iter().all(|sample| sample.is_finite()));
+            if voiced {
+                assert!(crate::dsp::rms(&output) > 0.01);
             }
         }
     }

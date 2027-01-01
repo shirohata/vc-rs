@@ -18,6 +18,7 @@
 //! - `StringStringEntryProto.key` = 1, `StringStringEntryProto.value` = 2
 
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -67,10 +68,12 @@ pub(super) struct ModelIo {
 /// the native shim).
 #[derive(Debug, Clone)]
 pub(super) struct RvcIoNames {
+    /// Validated V2 layout; None for conventional and legacy V1 exports.
+    pub(super) stream_layout: Option<Box<StreamFormat>>,
     pub(super) feats: String,
     pub(super) p_len: String,
-    pub(super) pitch: Option<String>,
-    pub(super) pitchf: Option<String>,
+    pub(super) pitch: String,
+    pub(super) pitchf: String,
     pub(super) sid: String,
     pub(super) audio: String,
     /// Optional latent-noise input. Some RVC exporters (e.g. RVC WebUI) expose
@@ -80,8 +83,39 @@ pub(super) struct RvcIoNames {
     /// fresh `N(0, 1)` tensor of this shape each inference; `None` means the model
     /// samples its own noise and needs no extra input.
     pub(super) rnd: Option<RvcRndInput>,
-    /// Whether the model was trained with F0 guidance (has pitch/pitchf inputs).
-    pub(super) has_pitch: bool,
+    /// Optional streaming Gaussian input: V1 `[1,audio_len,1]`, V2
+    /// `[1,frames*noise_frame_hop,1]` packed by feature frame. V2 includes all
+    /// independent source/AdaIN domains; it is not an audio-only noise buffer.
+    pub(super) nsf_noise: Option<String>,
+    /// Optional NSF fundamental-phase input of a streaming export
+    /// (`phase_in`, shape `[1,1,harmonics]`): normalized phases at the window
+    /// start. V1 and RefineGAN use 1; MRF V2 uses 9.
+    /// Paired with [`phase_out`](Self::phase_out). `None` for non-streaming.
+    pub(super) phase_in: Option<String>,
+    /// Optional NSF fundamental-phase output of a streaming export. The current
+    /// export emits the per-sample `streaming_nsf_phase [1, audio_len, 1]` (the
+    /// phase of every generated sample), from which the host selects the next
+    /// window's `phase_in` for overlapping windows; an earlier export emitted a
+    /// scalar `phase_out [1, 1, 1]` (phase after the last sample). `None` for
+    /// non-streaming exports.
+    pub(super) phase_out: Option<String>,
+}
+
+/// Streaming-export format descriptor parsed from `rvc.*` metadata. Present only
+/// for rvc-onnx-web streaming exports (`rvc.export_mode == "streaming"`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StreamFormat {
+    /// `rvc.stream_format_version` — the phase/noise contract version (currently 1).
+    pub(super) version: u32,
+    /// `rvc.frame_hop` — output samples per feature frame (NSF upsampling factor).
+    /// `audio_len == feature_frames * frame_hop`.
+    pub(super) frame_hop: usize,
+    /// `rvc.sample_rate` — the model's output sample rate, the time base for the
+    /// per-frame phase advance `f0 / sample_rate * frame_hop`.
+    pub(super) sample_rate: u32,
+    pub(super) noise_frame_hop: usize,
+    pub(super) phase_channels: usize,
+    pub(super) linear_f0: bool,
 }
 
 /// The resolved name and static channel count (`inter_channels`, the middle axis
@@ -90,6 +124,19 @@ pub(super) struct RvcIoNames {
 pub(super) struct RvcRndInput {
     pub(super) name: String,
     pub(super) channels: i64,
+}
+
+impl RvcRndInput {
+    /// Validate and return the `rnd` middle-axis channel count (`inter_channels`)
+    /// as a positive value. The exported `channels` is a raw ONNX dim and must be
+    /// a positive integer to size the `[1, channels, frames]` noise tensor. Shared
+    /// by the ORT-TensorRT and native-TensorRT paths so both reject the same way.
+    pub(super) fn validate_channels(&self) -> Result<NonZeroUsize> {
+        usize::try_from(self.channels)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| anyhow!("RVC '{}' input has non-positive channel count", self.name))
+    }
 }
 
 // Accepted aliases per role, canonical (vcclient) name first. Resolution picks
@@ -104,21 +151,49 @@ const RVC_AUDIO_ALIASES: &[&str] = &["audio", "out", "output"];
 // Latent-noise input is optional, so it has no canonical fallback: a model
 // either exports it under one of these names or samples noise internally.
 const RVC_RND_ALIASES: &[&str] = &["rnd", "z"];
+// Streaming-export I/O (rvc-onnx-web). All optional; absent on non-streaming
+// exports. Names are fixed by `rvc.stream_format_version` 1.
+const RVC_NSF_NOISE_ALIASES: &[&str] = &["nsf_noise"];
+const RVC_PHASE_IN_ALIASES: &[&str] = &["phase_in"];
+// `stream_format_version` 1 first emitted a scalar `phase_out [1,1,1]` (phase
+// after the last sample). The current export emits the per-sample
+// `streaming_nsf_phase [1, audio_len, 1]` so the host can pick the next window's
+// `phase_in` for overlapping windows. Prefer the per-sample name; the scalar is
+// kept for back-compat (it falls back to CPU phase accumulation).
+const RVC_PHASE_OUT_ALIASES: &[&str] = &["streaming_nsf_phase", "phase_out"];
 
 impl RvcIoNames {
+    pub(super) fn phase_channels(&self) -> usize {
+        self.stream_layout
+            .as_deref()
+            .map_or(1, |s| s.phase_channels)
+    }
+    /// Only the per-sample trace can carry phase between overlapping windows.
+    /// The legacy scalar is the window's final phase, so it must use the CPU
+    /// fallback just like an export without a phase output. Keep input binding
+    /// independent of this choice in both native and pinned TensorRT paths.
+    pub(super) fn per_sample_phase_out(&self) -> Option<&str> {
+        self.phase_out
+            .as_deref()
+            .filter(|name| *name == "streaming_nsf_phase")
+    }
+
     /// The canonical vcclient names, for tests/benchmarks that synthesize a
     /// profile without a real model to resolve against.
     #[cfg(test)]
     pub(super) fn canonical() -> Self {
         Self {
+            stream_layout: None,
             feats: "feats".to_string(),
             p_len: "p_len".to_string(),
-            pitch: Some("pitch".to_string()),
-            pitchf: Some("pitchf".to_string()),
+            pitch: "pitch".to_string(),
+            pitchf: "pitchf".to_string(),
             sid: "sid".to_string(),
             audio: "audio".to_string(),
             rnd: None,
-            has_pitch: true,
+            nsf_noise: None,
+            phase_in: None,
+            phase_out: None,
         }
     }
 }
@@ -167,78 +242,151 @@ impl ModelIo {
         Ok(())
     }
 
-    /// Inspect the `metadata` property JSON to see if the exporter explicitly
-    /// recorded the model's F0 state:
-    /// - `Some(true)` when metadata claims `"f0": 1` or `"f0": true`
-    /// - `Some(false)` when metadata claims `"f0": 0` or `"f0": false`
-    /// - `None` when metadata or `"f0"` field is unrecorded.
-    pub(super) fn claimed_f0(&self) -> Option<bool> {
-        let metadata = self.metadata_value("metadata")?;
-        let compact: String = metadata.chars().filter(|c| !c.is_whitespace()).collect();
-        if compact.contains(r#""f0":1"#) || compact.contains(r#""f0":true"#) {
-            Some(true)
-        } else if compact.contains(r#""f0":0"#) || compact.contains(r#""f0":false"#) {
-            Some(false)
-        } else {
-            None
-        }
-    }
-
     /// Resolve every RVC generator I/O name to the alias this model exports,
     /// erroring with the model's actual names when a role cannot be matched.
     pub(super) fn resolve_rvc_io_names(&self) -> Result<RvcIoNames> {
-        let pitch = self.resolve_optional_input_alias(RVC_PITCH_ALIASES);
-        let pitchf = self.resolve_optional_input_alias(RVC_PITCHF_ALIASES);
-
-        // Require that pitch and pitchf inputs must either BOTH exist or NEITHER exist.
-        if pitch.is_some() != pitchf.is_some() {
-            bail!(
-                "RVC model input tensor mismatch: pitch input is {:?}, but pitchf input is {:?}. \
-                 Pitch inputs must either both exist (F0-enabled) or neither exist (F0-disabled).",
-                pitch,
-                pitchf
-            );
-        }
-
-        let has_pitch = pitch.is_some();
-        let claimed_f0 = self.claimed_f0();
-
-        // Enforce strict agreement between model metadata claims and actual ONNX graph inputs!
-        match claimed_f0 {
-            Some(true) if !has_pitch => {
-                bail!(
-                    "RVC model metadata explicitly claims f0=1/true (F0 enabled), \
-                     but the ONNX model graph is missing required 'pitch' and 'pitchf' input tensors!"
-                );
-            }
-            Some(false) if has_pitch => {
-                bail!(
-                    "RVC model metadata explicitly claims f0=0/false (F0 disabled), \
-                     but the ONNX model graph unexpectedly contains 'pitch'/'pitchf' input tensors!"
-                );
-            }
-            _ => {}
-        }
-
         Ok(RvcIoNames {
+            stream_layout: self
+                .stream_format()?
+                .filter(|s| s.version == 2)
+                .map(Box::new),
             feats: self.resolve_input_alias("feats", RVC_FEATS_ALIASES)?,
             p_len: self.resolve_input_alias("p_len", RVC_P_LEN_ALIASES)?,
-            pitch,
-            pitchf,
+            pitch: self.resolve_input_alias("pitch", RVC_PITCH_ALIASES)?,
+            pitchf: self.resolve_input_alias("pitchf", RVC_PITCHF_ALIASES)?,
             sid: self.resolve_input_alias("sid", RVC_SID_ALIASES)?,
             audio: self.resolve_rvc_output()?,
             rnd: self.resolve_rvc_rnd()?,
-            has_pitch,
+            // Streaming I/O is optional; `find_input`/`find_output` return `None`
+            // for non-streaming exports, leaving those paths untouched.
+            nsf_noise: self.find_input_alias(RVC_NSF_NOISE_ALIASES),
+            phase_in: self.find_input_alias(RVC_PHASE_IN_ALIASES),
+            phase_out: self.resolve_rvc_phase_out()?,
         })
     }
 
-    fn resolve_optional_input_alias(&self, aliases: &[&str]) -> Option<String> {
-        for alias in aliases {
-            if self.input(alias).is_some() {
-                return Some((*alias).to_string());
-            }
+    fn resolve_rvc_phase_out(&self) -> Result<Option<String>> {
+        let Some(name) = self.find_output_alias(RVC_PHASE_OUT_ALIASES) else {
+            return Ok(None);
+        };
+        let tensor = self
+            .output(&name)
+            .ok_or_else(|| anyhow!("RVC phase output '{name}' not found"))?;
+        let per_sample = name == "streaming_nsf_phase";
+        let expected = if per_sample {
+            "float32 [1, audio_len, 1]"
+        } else {
+            "float32 [1, 1, 1]"
+        };
+        let shape_valid = tensor.dims.len() == 3
+            && tensor.dims[0] == 1
+            && tensor.dims[2] == self.stream_format()?.map_or(1, |s| s.phase_channels) as i64
+            && if per_sample {
+                tensor.dims[1] >= 0
+            } else {
+                tensor.dims[1] == 1
+            };
+        if tensor.elem_type != 1 || !shape_valid {
+            bail!(
+                "RVC phase output '{name}' must be {expected}; got {}",
+                tensor.describe()
+            );
         }
-        None
+        Ok(Some(name))
+    }
+
+    /// First matching input name among `aliases`, or `None` (optional inputs).
+    fn find_input_alias(&self, aliases: &[&str]) -> Option<String> {
+        aliases
+            .iter()
+            .find(|alias| self.input(alias).is_some())
+            .map(|alias| (*alias).to_string())
+    }
+
+    /// First matching output name among `aliases`, or `None` (optional outputs).
+    fn find_output_alias(&self, aliases: &[&str]) -> Option<String> {
+        aliases
+            .iter()
+            .find(|alias| self.output(alias).is_some())
+            .map(|alias| (*alias).to_string())
+    }
+
+    /// Streaming-export descriptor, or `None` for a non-streaming export. A model
+    /// is streaming when `rvc.export_mode == "streaming"`; the frame hop and
+    /// sample rate are then required (they set the phase/noise time base).
+    pub(super) fn stream_format(&self) -> Result<Option<StreamFormat>> {
+        if self.metadata_value("rvc.export_mode") != Some("streaming") {
+            return Ok(None);
+        }
+        let version = self
+            .metadata_value("rvc.stream_format_version")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .ok_or_else(|| anyhow!("streaming RVC export is missing rvc.stream_format_version"))?;
+        let frame_hop = self
+            .metadata_value("rvc.frame_hop")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|hop| *hop > 0)
+            .ok_or_else(|| anyhow!("streaming RVC export is missing a positive rvc.frame_hop"))?;
+        let sample_rate = self
+            .metadata_value("rvc.sample_rate")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|rate| *rate > 0)
+            .ok_or_else(|| anyhow!("streaming RVC export is missing a positive rvc.sample_rate"))?;
+        let (noise_frame_hop, phase_channels, linear_f0) = if version == 2 {
+            let positive = |key: &str| -> Result<usize> {
+                self.metadata_value(key)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| anyhow!("streaming V2 requires positive {key}"))
+            };
+            let noise = positive("rvc.noise_frame_hop")?;
+            let phases = positive("rvc.phase_channels")?;
+            let vocoder = self.metadata_value("rvc.vocoder");
+            if !matches!(
+                (vocoder, phases),
+                (Some("MRF HiFi-GAN"), 9) | (Some("RefineGAN"), 1)
+            ) || noise > 1_000_000
+                || noise < frame_hop
+                || (vocoder == Some("MRF HiFi-GAN") && noise != frame_hop * 9)
+                || frame_hop.checked_mul(100) != Some(sample_rate as usize)
+            {
+                bail!("unsupported streaming V2 vocoder/layout");
+            }
+            for (name, last) in [("phase_in", phases as i64), ("nsf_noise", 1)] {
+                let t = self
+                    .input(name)
+                    .ok_or_else(|| anyhow!("streaming V2 requires {name}"))?;
+                if t.elem_type != 1
+                    || t.dims.len() != 3
+                    || t.dims[0] != 1
+                    || t.dims[2] != last
+                    || (name == "phase_in" && t.dims[1] != 1)
+                {
+                    bail!("invalid streaming V2 {name} shape/type");
+                }
+            }
+            let output = self
+                .output("streaming_nsf_phase")
+                .ok_or_else(|| anyhow!("streaming V2 requires per-sample phase trace"))?;
+            if output.elem_type != 1
+                || output.dims.len() != 3
+                || output.dims[0] != 1
+                || output.dims[2] != phases as i64
+            {
+                bail!("invalid streaming V2 phase trace");
+            }
+            (noise, phases, vocoder == Some("RefineGAN"))
+        } else {
+            (frame_hop, 1, false)
+        };
+        Ok(Some(StreamFormat {
+            version,
+            frame_hop,
+            sample_rate,
+            noise_frame_hop,
+            phase_channels,
+            linear_f0,
+        }))
     }
 
     /// Detect the optional latent-noise input. Returns `None` when the model
@@ -304,17 +452,20 @@ impl ModelIo {
         })
     }
 
-    pub(super) fn validate_rvc_metadata(&self, io_names: &RvcIoNames) -> Result<()> {
-        if let Some(claimed) = self.claimed_f0() {
-            info!(
-                "RVC metadata validated: claimed f0={} matches ONNX graph pitch tensors",
-                claimed
-            );
-        } else {
-            info!(
-                "RVC metadata: no explicit f0 property recorded; inferred has_pitch={} from ONNX graph tensors",
-                io_names.has_pitch
-            );
+    pub(super) fn validate_rvc_metadata(&self) -> Result<()> {
+        if let Some(metadata) = self.metadata_value("metadata") {
+            // Exporters format the `f0` flag differently: vcclient emits the
+            // spaced integer `"f0": 1` (Python `json.dumps`), while compact
+            // exporters (RVC_CONVERTER / rvc-onnx-web) emit `"f0":true`. Strip
+            // whitespace and accept either truthy form so all of them load;
+            // f0=0 / f0=false (non-pitch models) still fail this guard. The
+            // leading quote in the needle keeps `"dynamicShapes":true` etc. from
+            // matching.
+            let compact: String = metadata.chars().filter(|c| !c.is_whitespace()).collect();
+            if !compact.contains(r#""f0":1"#) && !compact.contains(r#""f0":true"#) {
+                bail!("RVC model metadata does not indicate f0=1 or f0=true: {metadata}");
+            }
+            info!("RVC metadata: {metadata}");
         }
         Ok(())
     }
@@ -326,6 +477,16 @@ impl ModelIo {
     /// back to the [`RVC_SAMPLE_RATE`](super::shape::RVC_SAMPLE_RATE) default.
     /// Dependency-free string parse, matching `validate_rvc_metadata`.
     pub(super) fn rvc_sample_rate(&self) -> Option<u32> {
+        // Streaming exports record the rate as a dedicated `rvc.sample_rate` key
+        // rather than inside the `metadata` JSON blob; prefer it when present so a
+        // 40/48 kHz streaming model is not mis-sized to the default.
+        if let Some(rate) = self
+            .metadata_value("rvc.sample_rate")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|rate| *rate > 0)
+        {
+            return Some(rate);
+        }
         let metadata = self.metadata_value("metadata")?;
         let compact: String = metadata.chars().filter(|c| !c.is_whitespace()).collect();
         const KEY: &str = r#""samplingRate":"#;
@@ -785,35 +946,36 @@ mod tests {
     }
 
     #[test]
-    fn validates_strict_f0_metadata_claims_against_graph_tensors() {
-        // 1. Claim f0=1 with pitch tensors present -> OK
-        let io_f0_enabled = io_with_metadata(r#"{"f0": 1}"#);
-        let names_f0_enabled = io_f0_enabled.resolve_rvc_io_names().unwrap();
-        assert!(names_f0_enabled.has_pitch);
-        assert!(io_f0_enabled.validate_rvc_metadata(&names_f0_enabled).is_ok());
+    fn accepts_spaced_integer_and_compact_boolean_f0() {
+        // vcclient spaced integer, plus the compact/spaced boolean forms emitted
+        // by RVC_CONVERTER / rvc-onnx-web.
+        for json in [
+            r#"{"f0": 1}"#,
+            r#"{"f0":1}"#,
+            r#"{"f0":true,"samplingRate":32000}"#,
+            r#"{"f0": true}"#,
+        ] {
+            assert!(
+                io_with_metadata(json).validate_rvc_metadata().is_ok(),
+                "should accept {json}"
+            );
+        }
+    }
 
-        // 2. Claim f0=0 with pitch tensors present -> ERR
-        let io_mismatch_disabled = io_with_metadata(r#"{"f0": 0}"#);
-        let err_disabled = io_mismatch_disabled.resolve_rvc_io_names().unwrap_err().to_string();
-        assert!(err_disabled.contains("metadata explicitly claims f0=0/false"), "{err_disabled}");
-
-        // 3. Claim f0=0 with NO pitch tensors -> OK
-        let mut io_disabled_ok = rvc_io(&["feats", "p_len", "sid"], &["audio"]);
-        io_disabled_ok.metadata = vec![("metadata".to_string(), r#"{"f0": 0}"#.to_string())];
-        let names_disabled = io_disabled_ok.resolve_rvc_io_names().unwrap();
-        assert!(!names_disabled.has_pitch);
-        assert!(io_disabled_ok.validate_rvc_metadata(&names_disabled).is_ok());
-
-        // 4. Claim f0=1 with NO pitch tensors -> ERR
-        let mut io_mismatch_enabled = rvc_io(&["feats", "p_len", "sid"], &["audio"]);
-        io_mismatch_enabled.metadata = vec![("metadata".to_string(), r#"{"f0": 1}"#.to_string())];
-        let err_enabled = io_mismatch_enabled.resolve_rvc_io_names().unwrap_err().to_string();
-        assert!(err_enabled.contains("metadata explicitly claims f0=1/true"), "{err_enabled}");
-
-        // 5. Partial pitch tensors (pitch present, pitchf missing) -> ERR
-        let io_partial = rvc_io(&["feats", "p_len", "pitch", "sid"], &["audio"]);
-        let err_partial = io_partial.resolve_rvc_io_names().unwrap_err().to_string();
-        assert!(err_partial.contains("pitch input is Some"), "{err_partial}");
+    #[test]
+    fn rejects_non_pitch_f0_metadata() {
+        for json in [r#"{"f0":0}"#, r#"{"f0": 0}"#, r#"{"f0":false}"#] {
+            assert!(
+                io_with_metadata(json).validate_rvc_metadata().is_err(),
+                "should reject {json}"
+            );
+        }
+        // Absent metadata is permitted (the guard only runs when present).
+        assert!(
+            rvc_io(&["feats", "p_len", "pitch", "pitchf", "sid"], &["audio"])
+                .validate_rvc_metadata()
+                .is_ok()
+        );
     }
 
     #[test]
@@ -906,6 +1068,177 @@ mod tests {
         let err = io.resolve_rvc_io_names().unwrap_err().to_string();
         assert!(err.contains("rnd"), "{err}");
         assert!(err.contains("static channel count"), "{err}");
+    }
+
+    #[test]
+    fn resolves_streaming_io_and_format() {
+        // rvc-onnx-web streaming export: rnd + nsf_noise + phase_in inputs and a
+        // phase_out output, with the rvc.* metadata keys.
+        let mut io = rvc_io(
+            &["phone", "phone_lengths", "pitch", "nsff0", "sid"],
+            &["audio"],
+        );
+        io.inputs.push(TensorInfo {
+            name: "rnd".to_string(),
+            elem_type: 1,
+            dims: vec![1, 192, 0],
+        });
+        io.inputs.push(TensorInfo {
+            name: "nsf_noise".to_string(),
+            elem_type: 1,
+            dims: vec![1, 0, 1],
+        });
+        io.inputs.push(TensorInfo {
+            name: "phase_in".to_string(),
+            elem_type: 1,
+            dims: vec![1, 1, 1],
+        });
+        io.outputs.push(TensorInfo {
+            name: "streaming_nsf_phase".to_string(),
+            elem_type: 1,
+            dims: vec![1, 0, 1],
+        });
+        io.metadata = vec![
+            ("rvc.export_mode".to_string(), "streaming".to_string()),
+            ("rvc.stream_format_version".to_string(), "1".to_string()),
+            ("rvc.frame_hop".to_string(), "480".to_string()),
+            ("rvc.sample_rate".to_string(), "48000".to_string()),
+        ];
+
+        let names = io.resolve_rvc_io_names().unwrap();
+        assert_eq!(names.pitchf, "nsff0");
+        assert_eq!(names.nsf_noise.as_deref(), Some("nsf_noise"));
+        assert_eq!(names.phase_in.as_deref(), Some("phase_in"));
+        assert_eq!(names.phase_out.as_deref(), Some("streaming_nsf_phase"));
+
+        let stream = io.stream_format().unwrap().expect("streaming format");
+        assert_eq!(stream.version, 1);
+        assert_eq!(stream.frame_hop, 480);
+        assert_eq!(stream.sample_rate, 48_000);
+        // Streaming exports record the rate as `rvc.sample_rate`, not a JSON blob.
+        assert_eq!(io.rvc_sample_rate(), Some(48_000));
+    }
+
+    #[test]
+    fn v2_layout_rejects_inconsistent_noise_phase_and_rate_metadata() {
+        let model = vc_convert::pth_to_onnx(
+            vc_convert::test_fixtures::tiny_applio_mrf_pth(),
+            &vc_convert::ConvertOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        super::super::tests::with_temp_model("v2-layout", &model.onnx_bytes, |path| {
+            let original = read_model_io(path).unwrap();
+            let layout = original.stream_format().unwrap().unwrap();
+            assert_eq!((layout.phase_channels, layout.noise_frame_hop), (9, 3600));
+            for (key, value) in [
+                ("rvc.phase_channels", "1"),
+                ("rvc.noise_frame_hop", "0"),
+                ("rvc.noise_frame_hop", "400"),
+                ("rvc.sample_rate", "48000"),
+                ("rvc.vocoder", "unknown"),
+            ] {
+                let mut io = original.clone();
+                io.metadata.iter_mut().find(|(k, _)| k == key).unwrap().1 = value.into();
+                assert!(io.resolve_rvc_io_names().is_err(), "{key}={value}");
+            }
+            let mut io = original.clone();
+            io.inputs
+                .iter_mut()
+                .find(|t| t.name == "phase_in")
+                .unwrap()
+                .dims[2] = 1;
+            assert!(io.resolve_rvc_io_names().is_err());
+            let mut io = original;
+            io.outputs.retain(|t| t.name != "streaming_nsf_phase");
+            assert!(io.resolve_rvc_io_names().is_err());
+        });
+    }
+
+    #[test]
+    fn non_streaming_export_has_no_stream_format_or_extra_io() {
+        let io = rvc_io(&["feats", "p_len", "pitch", "pitchf", "sid"], &["audio"]);
+        let names = io.resolve_rvc_io_names().unwrap();
+        assert!(names.nsf_noise.is_none());
+        assert!(names.phase_in.is_none());
+        assert!(names.phase_out.is_none());
+        assert!(io.stream_format().unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_phase_outputs_use_cpu_carry_without_disabling_stream_inputs() {
+        for phase_name in [None, Some("phase_out"), Some("streaming_nsf_phase")] {
+            let mut io = rvc_io(
+                &[
+                    "phone",
+                    "phone_lengths",
+                    "pitch",
+                    "nsff0",
+                    "sid",
+                    "nsf_noise",
+                    "phase_in",
+                ],
+                &["audio"],
+            );
+            if let Some(name) = phase_name {
+                io.outputs.push(TensorInfo {
+                    name: name.to_string(),
+                    elem_type: 1,
+                    dims: if name == "phase_out" {
+                        vec![1, 1, 1]
+                    } else {
+                        vec![1, 0, 1]
+                    },
+                });
+            }
+            let names = io.resolve_rvc_io_names().unwrap();
+            assert_eq!(names.nsf_noise.as_deref(), Some("nsf_noise"));
+            assert_eq!(names.phase_in.as_deref(), Some("phase_in"));
+            assert_eq!(names.phase_out.as_deref(), phase_name);
+            assert_eq!(
+                names.per_sample_phase_out(),
+                phase_name.filter(|name| *name == "streaming_nsf_phase")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_phase_output_types_and_shapes() {
+        for (name, elem_type, dims) in [
+            ("streaming_nsf_phase", 7, vec![1, 0, 1]),
+            ("streaming_nsf_phase", 1, vec![1, 0]),
+            ("streaming_nsf_phase", 1, vec![2, 0, 1]),
+            ("streaming_nsf_phase", 1, vec![1, 0, 2]),
+            ("phase_out", 1, vec![1, 0, 1]),
+            ("phase_out", 1, vec![1, 3, 1]),
+        ] {
+            let mut io = rvc_io(
+                &["phone", "phone_lengths", "pitch", "nsff0", "sid"],
+                &["audio"],
+            );
+            io.outputs.push(TensorInfo {
+                name: name.to_string(),
+                elem_type,
+                dims,
+            });
+            let error = io.resolve_rvc_io_names().unwrap_err().to_string();
+            assert!(
+                error.contains(name) && error.contains("must be float32"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_export_missing_frame_hop_errors() {
+        let mut io = rvc_io(&["feats", "p_len", "pitch", "pitchf", "sid"], &["audio"]);
+        io.metadata = vec![
+            ("rvc.export_mode".to_string(), "streaming".to_string()),
+            ("rvc.stream_format_version".to_string(), "1".to_string()),
+            ("rvc.sample_rate".to_string(), "48000".to_string()),
+        ];
+        let err = io.stream_format().unwrap_err().to_string();
+        assert!(err.contains("rvc.frame_hop"), "{err}");
     }
 
     #[test]

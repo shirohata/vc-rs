@@ -30,13 +30,31 @@ models:
 compare-audio *args:
     ./scripts/compare-audio.ps1 {{args}}
 
+# Compare SOLA / PSOLA / phase vocoder with matched WAV settings. Pass models,
+# -InputWav, and -KeepArtifacts to retain WAVs, seam CSVs and timing reports.
+compare-smoothers *args:
+    ./scripts/join_sweep.ps1 {{args}}
+
 # Fast workspace tests, no GPU stack (TensorRT shim disabled).
 test-cpu:
     . ./scripts/rustflags.ps1; $env:VC_RS_ENABLE_NATIVE_TENSORRT = "0"; cargo test --workspace
 
+# Run the CI Rust test suites (.github/workflows/ci.yml): the `cpu` feature
+# gates differ from test-cpu's default features, so cpu-only breakage only
+# shows up here. No GPU stack needed. The CI PowerShell SDK-selection check
+# (scripts/test-tensorrt-sdk.ps1) is separate and is not run by this recipe.
+test-ci:
+    . ./scripts/rustflags.ps1; $env:VC_RS_ENABLE_NATIVE_TENSORRT = "0"; cargo test -p vc-core -p vc-app -p vc-cli --no-default-features --features cpu && cargo test -p vc-gui -p vc-vst3 -p vc-convert -p vc-models
+    just test-gui-variants
+    pwsh -NoProfile -File scripts/test-release-scan.ps1
+
+# Package-scoped UI checks with each distribution's isolated feature set.
+test-gui-variants:
+    . ./scripts/rustflags.ps1; $env:VC_RS_ENABLE_NATIVE_TENSORRT = "0"; cargo test -p vc-gui --no-default-features --features windowsml,rnnoise,gtcrn && cargo test -p vc-gui --no-default-features --features tensorrt,rnnoise,gtcrn
+
 # Full workspace tests with the native TensorRT shim (activates the GPU stack).
 test:
-    . ./scripts/activate.ps1; . ./scripts/rustflags.ps1; cargo test --workspace
+    . ./scripts/activate.ps1; . ./scripts/rustflags.ps1; cargo test --workspace --features tensorrt
 
 # Microbenchmarks for the vc-core CPU hot paths (dsp/sola). No GPU stack needed:
 # the bench target doesn't enable `tensorrt`, so the native shim is never built.
@@ -44,13 +62,17 @@ test:
 bench *args:
     cargo bench -p vc-core -- {{args}}
 
-# Dev CLI build — both backends in one vc-rs.exe (activates the GPU stack).
+# Phase-vocoder crossfade alone, excluding inference/SOLA search/resampling.
+bench-phase-vocoder *args:
+    cargo bench -p vc-core --bench phase_vocoder -- {{args}}
+
+# Default Windows ML build; no NVIDIA SDK needed.
 build:
-    . ./scripts/activate.ps1; . ./scripts/rustflags.ps1; cargo build --release
+    . ./scripts/rustflags.ps1; cargo build --release
 
 # Single-provider CLI build: `just build-cli windowsml` (GPU-free) or `tensorrt`.
 build-cli variant="windowsml":
-    . ./scripts/activate.ps1; . ./scripts/rustflags.ps1; cargo build --release -p vc-cli --no-default-features --features {{variant}}
+    if ('{{variant}}' -in @('tensorrt', 'cuda')) { . ./scripts/activate.ps1 }; . ./scripts/rustflags.ps1; cargo build --release -p vc-cli --no-default-features --features {{variant}}
 
 # Bundle the VST3 plugin into target/bundled: `just bundle [windowsml|tensorrt]`.
 bundle variant="windowsml":
@@ -84,9 +106,9 @@ release *args:
 fmt:
     cargo fmt --all
 
-# Clippy across the workspace (activates the GPU stack).
+# Clippy across the workspace, including opt-in native TensorRT (activates the GPU stack).
 lint:
-    . ./scripts/activate.ps1; . ./scripts/rustflags.ps1; cargo clippy --workspace --all-targets
+    . ./scripts/activate.ps1; . ./scripts/rustflags.ps1; cargo clippy --workspace --all-targets --features tensorrt
 
 # Remove build artifacts.
 clean:

@@ -1,8 +1,26 @@
 #![allow(dead_code)]
 
 use anyhow::{anyhow, Result};
-use audioadapter_buffers::direct::SequentialSlice;
-use rubato::{Fft, FixedSync, Resampler};
+// Use rubato's re-export so the buffer adapter always implements the exact
+// trait version accepted by the resampler across dependency upgrades.
+use rubato::audioadapter_buffers::direct::SequentialSlice;
+use rubato::{Fft, FixedSync, Resampler, WindowFunction};
+
+#[path = "dsp/adaptive_output.rs"]
+mod adaptive_output;
+pub use adaptive_output::{AdaptiveOutputResampler, MAX_CLOCK_CORRECTION_PPM};
+
+// Explicit paths also let the CPU bench compile these private adapters from
+// their source module without exposing their fixed-hop API to library users.
+#[path = "dsp/fixed_hop.rs"]
+mod fixed_hop;
+#[path = "dsp/input_resample.rs"]
+mod input_resample;
+#[path = "dsp/output_resample.rs"]
+mod output_resample;
+pub(crate) use input_resample::FixedInputResampler;
+pub(crate) use output_resample::OutputResampler;
+pub use output_resample::ResampleMonoScratch;
 
 const STREAM_RESAMPLE_CHUNK: usize = 480;
 const STREAM_RESAMPLE_COMPACT_THRESHOLD: usize = STREAM_RESAMPLE_CHUNK * 8;
@@ -10,10 +28,9 @@ const STREAM_RESAMPLE_COMPACT_THRESHOLD: usize = STREAM_RESAMPLE_CHUNK * 8;
 /// Samples in a `chunk_ms` window at `sample_rate`, with a hard 128-sample
 /// floor.
 ///
-/// The floor keeps every front-end's chunk above the minimum the feature/F0
-/// extractors need at low sample rates or tiny chunk sizes; it is a shared
-/// invariant, so the three realtime drivers (CLI/GUI worker, VST3 worker) call
-/// this rather than each re-deriving the formula.
+/// Used for generic buffering, passthrough, and latency estimates. RVC model
+/// hops must instead use `validation::RvcChunkTiming`: flooring a sample count
+/// here cannot establish an exact duration on the model's 10 ms frame grid.
 pub fn chunk_samples_for_rate(sample_rate: u32, chunk_ms: u32) -> usize {
     ((sample_rate as u64 * chunk_ms as u64) / 1000).max(128) as usize
 }
@@ -79,12 +96,12 @@ pub fn downmix_to_mono_into(input: &[f32], channels: usize, output: &mut [f32]) 
     match channels {
         1 => output.copy_from_slice(input),
         2 => {
-            for (dst, frame) in output.iter_mut().zip(input.chunks_exact(2)) {
+            for (dst, frame) in output.iter_mut().zip(input.as_chunks::<2>().0) {
                 *dst = (frame[0] + frame[1]) * 0.5;
             }
         }
         4 => {
-            for (dst, frame) in output.iter_mut().zip(input.chunks_exact(4)) {
+            for (dst, frame) in output.iter_mut().zip(input.as_chunks::<4>().0) {
                 *dst = (frame[0] + frame[1] + frame[2] + frame[3]) * 0.25;
             }
         }
@@ -107,13 +124,13 @@ pub fn upmix_mono_into<T: Copy>(mono: &[T], channels: usize, output: &mut [T]) {
     match channels {
         1 => output.copy_from_slice(mono),
         2 => {
-            for (frame, &sample) in output.chunks_exact_mut(2).zip(mono) {
+            for (frame, &sample) in output.as_chunks_mut::<2>().0.iter_mut().zip(mono) {
                 frame[0] = sample;
                 frame[1] = sample;
             }
         }
         4 => {
-            for (frame, &sample) in output.chunks_exact_mut(4).zip(mono) {
+            for (frame, &sample) in output.as_chunks_mut::<4>().0.iter_mut().zip(mono) {
                 frame[0] = sample;
                 frame[1] = sample;
                 frame[2] = sample;
@@ -170,6 +187,46 @@ pub struct RmsMixScratch {
     output_rms: Vec<f32>,
 }
 
+const RMS_ENVELOPE_WINDOW_HOPS: usize = 4;
+const RMS_MIX_FLOOR: f32 = 1e-3;
+
+/// The envelope's zero padding attenuates both RMS values equally, but a fixed
+/// denominator floor would not share that attenuation. Apply the same support
+/// weight to the floor, interpolated on the same anchors, so quiet overlapping
+/// candidates do not acquire a gain dip just because one window ends sooner.
+/// Only the last four anchors can be partial; retain one preceding full anchor
+/// for interpolation. The stack array avoids per-sample square roots or storage.
+struct RmsMixFloorTail {
+    values: [f32; RMS_ENVELOPE_WINDOW_HOPS + 1],
+    len: usize,
+    start_sample: usize,
+}
+
+impl RmsMixFloorTail {
+    fn new(samples: usize, hop: usize) -> Self {
+        let frames = samples.div_ceil(hop);
+        let mut tail = Self {
+            values: [RMS_MIX_FLOOR; RMS_ENVELOPE_WINDOW_HOPS + 1],
+            len: frames.min(RMS_ENVELOPE_WINDOW_HOPS + 1),
+            start_sample: frames.saturating_sub(RMS_ENVELOPE_WINDOW_HOPS + 1) * hop,
+        };
+        let window = hop.saturating_mul(RMS_ENVELOPE_WINDOW_HOPS).max(1);
+        for (index, value) in tail.values[..tail.len].iter_mut().enumerate() {
+            let available = samples.saturating_sub(tail.start_sample + index * hop);
+            *value *= (available.min(window) as f32 / window as f32).sqrt();
+        }
+        tail
+    }
+
+    fn at(&self, index: usize, hop: usize) -> f32 {
+        if index < self.start_sample {
+            RMS_MIX_FLOOR
+        } else {
+            rms_envelope_at(&self.values[..self.len], index - self.start_sample, hop)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RmsMixGainCurve {
     Linear,
@@ -211,8 +268,8 @@ pub fn compute_rms_envelope_into(input: &[f32], sample_rate: usize, output: &mut
         return;
     }
 
-    let hop_len = (sample_rate / 100).max(1);
-    let frame_len = hop_len.saturating_mul(4).max(1);
+    let hop_len = rms_envelope_hop_samples(sample_rate);
+    let frame_len = hop_len.saturating_mul(RMS_ENVELOPE_WINDOW_HOPS).max(1);
     let frame_count = input.len().div_ceil(hop_len);
     output.reserve(frame_count);
 
@@ -226,10 +283,10 @@ pub fn compute_rms_envelope_into(input: &[f32], sample_rate: usize, output: &mut
                 sum += square;
             }
         }
-        // Match the RVC WebUI-style frame grid by keeping 0, hop, 2*hop...
-        // starts and treating missing tail samples as zero padding. Do not
-        // change this to a short-frame denominator without retuning tests and
-        // comparing the SOLA-before envelope behavior.
+        // Points belong to sample positions 0, hop, 2*hop...; RMS mixing must
+        // preserve that grid across overlapping candidates of different lengths.
+        // Retain the forward window and zero-padded tail denominator. RMS mix
+        // must give its denominator floor the same support weight at the tail.
         output.push((sum / frame_len as f32).sqrt());
     }
 }
@@ -307,16 +364,17 @@ pub fn apply_rms_mix_with_scratch(
     // slower powf path without approximating nearby rates, which would change
     // the level curve.
     let gain_curve = RmsMixGainCurve::for_exponent(exponent);
-    let output_len = output.len();
+    let hop_len = rms_envelope_hop_samples(sample_rate);
+    let floor_tail = RmsMixFloorTail::new(output.len(), hop_len);
 
     for (index, sample) in output.iter_mut().enumerate() {
         if !sample.is_finite() {
             *sample = 0.0;
             continue;
         }
-        let in_rms = linear_resample_envelope_at(&scratch.input_rms, index, output_len);
-        let out_rms = linear_resample_envelope_at(&scratch.output_rms, index, output_len);
-        let out_rms = finite_nonnegative(out_rms).max(1e-3);
+        let in_rms = rms_envelope_at(&scratch.input_rms, index, hop_len);
+        let out_rms = rms_envelope_at(&scratch.output_rms, index, hop_len);
+        let out_rms = finite_nonnegative(out_rms).max(floor_tail.at(index, hop_len));
         let ratio = finite_nonnegative(in_rms) / out_rms;
         let gain = gain_curve.gain(ratio);
         let mixed = *sample * gain;
@@ -325,6 +383,9 @@ pub fn apply_rms_mix_with_scratch(
 }
 
 pub fn resample_mono(input: &[f32], from_hz: usize, to_hz: usize) -> Result<Vec<f32>> {
+    if from_hz == 0 || to_hz == 0 {
+        return Err(anyhow!("resampler sample rates must be positive"));
+    }
     if from_hz == to_hz {
         return Ok(input.to_vec());
     }
@@ -332,20 +393,17 @@ pub fn resample_mono(input: &[f32], from_hz: usize, to_hz: usize) -> Result<Vec<
         return Ok(Vec::new());
     }
 
-    let requested_chunk = 1024;
-    let mut resampler = Fft::<f32>::new(from_hz, to_hz, requested_chunk, 1, 1, FixedSync::Both)?;
-    let out_frames = resampler.process_all_needed_output_len(input.len()).max(1);
-    let input_adapter = SequentialSlice::new(input, 1, input.len())?;
-    let mut output = vec![0.0; out_frames];
-    let mut output_adapter = SequentialSlice::new_mut(&mut output, 1, out_frames)?;
-    let (_used_in, produced_out) = resampler.process_all_into_buffer(
-        &input_adapter,
-        &mut output_adapter,
-        input.len(),
-        None,
-    )?;
-
-    output.truncate(produced_out);
+    // Reuse the explicit block/drain implementation and its historical filter
+    // settings. rubato 5's process_all startup trim loses one sample for odd
+    // output blocks and can leave the filter delay on clips shorter than a
+    // block. Both alter the waveform/RMS reference, not merely vector length.
+    let mut resampler = OutputResampler::new(from_hz, to_hz, input.len())?;
+    resampler.append(input)?;
+    let mut output = Vec::new();
+    resampler.finish(&mut output)?;
+    let delay = resampler.delay_samples();
+    output.copy_within(delay.., 0);
+    output.truncate(output.len() - delay);
     Ok(output)
 }
 
@@ -361,16 +419,36 @@ pub struct StreamingResampleMono {
 
 impl StreamingResampleMono {
     pub fn new(from_hz: usize, to_hz: usize) -> Result<Self> {
+        Self::build(from_hz, to_hz, FixedSync::Input)
+    }
+
+    // Only FixedInputResampler selects this, after validating its lifetime hop.
+    // Both uses the same 480 hint, single sub-chunk and window, so the actual
+    // FFT/filter stay identical. At 44.1k -> 16k this feeds the 882-frame FFT
+    // directly instead of first waiting for 480-frame batches. Keep the public
+    // constructor's buffering contract unchanged for denoisers/passthrough.
+    fn for_fixed_hop(from_hz: usize, to_hz: usize) -> Result<Self> {
+        Self::build(from_hz, to_hz, FixedSync::Both)
+    }
+
+    fn build(from_hz: usize, to_hz: usize, fixed: FixedSync) -> Result<Self> {
+        if from_hz == 0 || to_hz == 0 {
+            return Err(anyhow!("resampler sample rates must be positive"));
+        }
         let resampler = if from_hz == to_hz {
             None
         } else {
-            Some(Fft::<f32>::new(
+            // Preserve this path's historical filter and single sub-chunk.
+            // Input/Both equivalence depends on keeping all three settings;
+            // changing the hint, split count or window needs waveform checks.
+            Some(Fft::<f32>::new_custom(
                 from_hz,
                 to_hz,
                 STREAM_RESAMPLE_CHUNK,
                 1,
                 1,
-                FixedSync::Input,
+                WindowFunction::BlackmanHarris2,
+                fixed,
             )?)
         };
         let discard_output = resampler
@@ -392,6 +470,26 @@ impl StreamingResampleMono {
         let mut output = Vec::new();
         self.process_into(input, &mut output)?;
         Ok(output)
+    }
+
+    /// Output-domain priming that covers every phase of the input batch and
+    /// FFT block, including the filter startup samples removed by this wrapper.
+    /// A fixed-timeline caller must buffer this deficit; it must not discard
+    /// burst output or insert fresh silence whenever a call emits too little.
+    pub(crate) fn fixed_output_delay_samples(&self) -> usize {
+        let Some(resampler) = self.resampler.as_ref() else {
+            return 0;
+        };
+        // After N input samples, at most B-1 are outside rubato and F-1 are
+        // waiting inside its FFT accumulator. Everything else has been emitted
+        // at the exact rational rate, except D trimmed filter-delay samples.
+        // Thus deficit <= ceil((B+F-2)*to/from)+D. Query both sizes: rubato's
+        // fixed input chunk and its FFT block differ at rates such as 44.1 kHz.
+        let pending = resampler.input_frames_max() as u128 + resampler.fft_size_in() as u128 - 2;
+        let pending_output = (pending * self.to_hz as u128).div_ceil(self.from_hz as u128);
+        usize::try_from(pending_output)
+            .expect("resampler delay must fit in usize")
+            .saturating_add(resampler.output_delay())
     }
 
     pub fn process_into(&mut self, input: &[f32], output: &mut Vec<f32>) -> Result<()> {
@@ -499,20 +597,21 @@ pub fn sola_offset(candidate: &[f32], reference: &[f32], search: usize) -> usize
     // term, and sliding the frame by one sample just drops the leaving sample's
     // square and adds the entering sample's. Maintaining it incrementally keeps
     // the denominator O(1) per offset, so each step costs one cross-correlation
-    // `dot` instead of two. Numerically equivalent to the full recompute (f32
-    // accumulation drifts negligibly over the bounded search range).
-    let mut window_energy = dot(&candidate[..frame], &candidate[..frame]);
+    // `dot` instead of two. Keep the initial sum and both squared samples in
+    // f64: subtracting a loud prefix in f32 can erase a quiet matching window's
+    // energy and make its score NaN. PSOLA's plain energy uses the same rule.
+    let mut window_energy = energy_f64(&candidate[..frame]);
     let mut best_offset = 0;
     let mut best_score = f32::MIN;
     for offset in 0..=max_offset {
         if offset > 0 {
-            let leaving = candidate[offset - 1];
-            let entering = candidate[offset + frame - 1];
+            let leaving = f64::from(candidate[offset - 1]);
+            let entering = f64::from(candidate[offset + frame - 1]);
             window_energy += entering * entering - leaving * leaving;
         }
         let window = &candidate[offset..offset + frame];
         let nom = dot(window, reference);
-        let den = (window_energy * reference_energy + 1e-9).sqrt();
+        let den = (window_energy * f64::from(reference_energy) + 1e-9).sqrt() as f32;
         let score = nom / den;
         if score > best_score {
             best_score = score;
@@ -523,8 +622,9 @@ pub fn sola_offset(candidate: &[f32], reference: &[f32], search: usize) -> usize
 }
 
 /// Normalized cross-correlation of two equal-length windows (the shorter length
-/// is used if they differ). This is the exact score [`sola_offset`] maximizes at
-/// a single offset: `dot(a, b) / sqrt(dot(a, a) * dot(b, b))`. Returns a value in
+/// is used if they differ). Evaluates the correlation [`sola_offset`] maximizes
+/// from freshly summed energies: `dot(a, b) / sqrt(dot(a, a) * dot(b, b) + 1e-9)`.
+/// The search retains its sliding window energy in f64. Returns a value in
 /// roughly `[-1, 1]`, and `0.0` for empty / zero-energy inputs. Diagnostics-only;
 /// the SOLA search keeps its own incremental energy bookkeeping.
 pub fn normalized_correlation(a: &[f32], b: &[f32]) -> f32 {
@@ -563,20 +663,38 @@ pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let a = &a[..n];
     let b = &b[..n];
     let mut acc = [0.0f32; LANES];
-    let mut a_chunks = a.chunks_exact(LANES);
-    let mut b_chunks = b.chunks_exact(LANES);
-    for (ca, cb) in a_chunks.by_ref().zip(b_chunks.by_ref()) {
+    let (a_chunks, a_tail) = a.as_chunks::<LANES>();
+    let (b_chunks, b_tail) = b.as_chunks::<LANES>();
+    for (ca, cb) in a_chunks.iter().zip(b_chunks) {
         for lane in 0..LANES {
             acc[lane] += ca[lane] * cb[lane];
         }
     }
-    let tail: f32 = a_chunks
-        .remainder()
-        .iter()
-        .zip(b_chunks.remainder())
-        .map(|(x, y)| x * y)
-        .sum();
+    let tail: f32 = a_tail.iter().zip(b_tail).map(|(x, y)| x * y).sum();
     acc.iter().sum::<f32>() + tail
+}
+
+/// Initial energy for SOLA/PSOLA's sliding windows. Convert before multiplying
+/// and summing; widening an f32 dot result cannot restore the quiet energy lost
+/// beside a loud prefix. Independent lanes keep this worker-side sum vectorizable.
+pub(crate) fn energy_f64(input: &[f32]) -> f64 {
+    const LANES: usize = 4;
+    let mut acc = [0.0_f64; LANES];
+    let (chunks, tail) = input.as_chunks::<LANES>();
+    for chunk in chunks {
+        for lane in 0..LANES {
+            let sample = f64::from(chunk[lane]);
+            acc[lane] += sample * sample;
+        }
+    }
+    let tail: f64 = tail
+        .iter()
+        .map(|&sample| {
+            let sample = f64::from(sample);
+            sample * sample
+        })
+        .sum();
+    acc.iter().sum::<f64>() + tail
 }
 
 /// One-pole smoothing coefficient for an exponential follower with the given
@@ -676,22 +794,24 @@ fn finite_nonnegative(value: f32) -> f32 {
     }
 }
 
-fn linear_resample_envelope_at(points: &[f32], index: usize, output_len: usize) -> f32 {
-    if output_len == 0 || points.is_empty() {
+fn rms_envelope_hop_samples(sample_rate: usize) -> usize {
+    (sample_rate / 100).max(1)
+}
+
+fn rms_envelope_at(points: &[f32], index: usize, hop_samples: usize) -> f32 {
+    if points.is_empty() {
         return 0.0;
     }
-    if points.len() == 1 || output_len == 1 {
-        return finite_nonnegative(points[0]);
+    let left = index / hop_samples;
+    // Hold the final measured value after its anchor. Do not stretch it to
+    // the candidate end: that changes the gain at shared source times when
+    // the next model window advances. No extra lookahead or delay is added.
+    if left >= points.len() - 1 {
+        return finite_nonnegative(points[points.len() - 1]);
     }
-
-    let last_point = points.len() - 1;
-    let last_output = output_len - 1;
-    let position = index as f32 * last_point as f32 / last_output as f32;
-    let left = position.floor() as usize;
-    let right = (left + 1).min(last_point);
-    let frac = position - left as f32;
+    let frac = (index % hop_samples) as f32 / hop_samples as f32;
     let left_value = finite_nonnegative(points[left]);
-    let right_value = finite_nonnegative(points[right]);
+    let right_value = finite_nonnegative(points[left + 1]);
     left_value + (right_value - left_value) * frac
 }
 
@@ -915,6 +1035,23 @@ mod tests {
     }
 
     #[test]
+    fn rms_envelope_sampling_preserves_anchors_and_holds_the_final_value() {
+        let points = [0.0, 1.0, 0.25];
+        for (sample, expected) in [
+            (0, 0.0),
+            (2, 0.5),
+            (4, 1.0),
+            (6, 0.625),
+            (8, 0.25),
+            (99, 0.25),
+        ] {
+            assert_eq!(rms_envelope_at(&points, sample, 4), expected);
+        }
+        assert_eq!(rms_envelope_at(&[], 2, 4), 0.0);
+        assert_eq!(rms_envelope_at(&[0.3], 2, 4), 0.3);
+    }
+
+    #[test]
     fn rms_mix_rate_one_keeps_output_unchanged() {
         let input = [0.1, 0.2, 0.3, 0.4];
         let mut output = [0.4, -0.2, 0.1, -0.3];
@@ -945,6 +1082,39 @@ mod tests {
         apply_rms_mix(&input, &mut output, 100, 0.0);
 
         assert_abs_diff_eq!(rms(&output), rms(&input), epsilon = 1e-6);
+    }
+
+    #[test]
+    fn rms_mix_keeps_shared_time_gain_independent_of_window_length() {
+        for sample_rate in [32_000, 40_000, 44_100, 48_000] {
+            let hop = sample_rate / 100;
+            let window = 22 * hop;
+            let advance = 10 * hop;
+            let next_window = window + 3 * hop + hop / 2;
+            let input = vec![0.1; advance + next_window];
+            // Both candidates contain exactly the same underlying waveform.
+            // Only their boundaries differ; no model randomness or SOLA search
+            // can account for a gain difference at a shared source sample.
+            let generated: Vec<f32> = (0..input.len())
+                .map(|i| if i < window - 5 * hop / 4 { 0.2 } else { 0.8 })
+                .collect();
+            for mix in [0.0, 0.5, 0.9] {
+                let mut previous = generated[..window].to_vec();
+                let mut next = generated[advance..advance + next_window].to_vec();
+                apply_rms_mix(&input[..window], &mut previous, sample_rate, mix);
+                apply_rms_mix(
+                    &input[advance..advance + next_window],
+                    &mut next,
+                    sample_rate,
+                    mix,
+                );
+                // Leave a complete 40 ms forward window on both sides. Finite
+                // candidate zero padding is a separate boundary policy.
+                for i in advance..window - 4 * hop {
+                    assert_abs_diff_eq!(previous[i], next[i - advance], epsilon = 1e-6);
+                }
+            }
+        }
     }
 
     #[test]
@@ -984,10 +1154,153 @@ mod tests {
     }
 
     #[test]
+    fn rms_mix_preserves_constant_gain_for_partial_hops_and_silence() {
+        for sample_rate in [32_000, 40_000, 44_100, 48_000] {
+            let hop = sample_rate / 100;
+            for len in [1, hop - 1, hop, hop + 1, 7 * hop + hop / 3] {
+                let input = vec![0.4; len];
+                let mut output = vec![0.8; len];
+                apply_rms_mix(&input, &mut output, sample_rate, 0.0);
+                assert!(output.iter().all(|sample| (*sample - 0.4).abs() < 1e-6));
+
+                output.fill(0.0);
+                apply_rms_mix(&input, &mut output, sample_rate, 0.0);
+                assert!(output.iter().all(|sample| *sample == 0.0));
+
+                output.fill(0.8);
+                apply_rms_mix(&vec![0.0; len], &mut output, sample_rate, 0.0);
+                assert!(output.iter().all(|sample| *sample == 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn rms_mix_preserves_full_window_and_above_floor_gains() {
+        let hop = 480;
+        let len = 12 * hop + 73;
+        let input: Vec<_> = (0..len)
+            .map(|i| 0.1 + 0.02 * (i as f32 * 0.013).sin())
+            .collect();
+        let raw: Vec<_> = (0..len)
+            .map(|i| {
+                if i < 9 * hop {
+                    0.01 + 0.005 * (i as f32 * 0.027).sin()
+                } else {
+                    0.0008
+                }
+            })
+            .collect();
+        let input_rms = compute_rms_envelope(&input, 48_000);
+        let output_rms = compute_rms_envelope(&raw, 48_000);
+        for mix in [0.0_f32, 0.5, 0.9] {
+            let mut actual = raw.clone();
+            apply_rms_mix(&input, &mut actual, 48_000, mix);
+            for i in 0..len {
+                let in_rms = rms_envelope_at(&input_rms, i, hop);
+                let out_rms = rms_envelope_at(&output_rms, i, hop);
+                // Both neighboring analysis anchors have complete support, or
+                // the denominator floor cannot participate. These samples must
+                // retain the pre-fix gain even when the same candidate ends quietly.
+                if (i / hop + 1) * hop + 4 * hop <= len || out_rms >= 0.001 {
+                    let old_gain = (in_rms / out_rms.max(0.001)).powf(1.0 - mix);
+                    assert_abs_diff_eq!(actual[i], raw[i] * old_gain, epsilon = 1e-7);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rms_mix_low_level_tail_keeps_constant_gain_for_partial_windows() {
+        for rate in [32_000, 40_000, 44_100, 48_000] {
+            let hop = rate / 100;
+            for len in [1, hop - 1, 4 * hop, 4 * hop + 1, 12 * hop + hop / 3] {
+                for level in [0.0_f32, 1e-8, 0.0008, 0.001, 0.002] {
+                    for mix in [0.0_f32, 0.5, 0.9, 1.0] {
+                        let input = vec![0.1; len];
+                        let mut output = vec![level; len];
+                        apply_rms_mix(&input, &mut output, rate, mix);
+                        let expected = level * (0.1 / level.max(0.001)).powf(1.0 - mix);
+                        assert!(
+                            output.iter().all(|v| (*v - expected).abs() < 2e-6),
+                            "rate={rate} len={len} level={level} mix={mix} tail={}",
+                            output[len - 1]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rms_mix_low_level_overlap_does_not_dip_at_the_previous_candidate_tail() {
+        let hop = 480;
+        let window = 12 * hop;
+        let advance = 10 * hop;
+        let input = vec![0.1; window];
+        for mix in [0.0, 0.5, 0.9] {
+            let mut previous = vec![0.0008; window];
+            let mut next = previous.clone();
+            apply_rms_mix(&input, &mut previous, 48_000, mix);
+            apply_rms_mix(&input, &mut next, 48_000, mix);
+            for i in advance..window {
+                assert_abs_diff_eq!(previous[i], next[i - advance], epsilon = 2e-6);
+            }
+        }
+    }
+
+    #[test]
     fn resamples_when_rubato_adjusts_input_frame_count() {
         let input = vec![0.0; 10_496];
         let out = resample_mono(&input, 48_000, 16_000).unwrap();
         assert_eq!(out.len(), 3_499);
+    }
+
+    #[test]
+    fn finite_resampling_trims_short_clips_and_odd_blocks_like_raw_fft() {
+        // Independent raw FFT reference: never call OutputResampler or rubato's
+        // convenience process_all (whose startup trim caused this regression).
+        for (from, to) in [(48_000, 44_100), (44_100, 48_000), (48_000, 16_000)] {
+            for len in [1, 7, 127, 1023, 1024, 1025, 3337] {
+                let mut input = vec![0.0; len];
+                input[0] = 0.4;
+                input[len - 1] += 0.6;
+                let mut fft = Fft::<f32>::new_custom(
+                    from,
+                    to,
+                    1024,
+                    1,
+                    1,
+                    WindowFunction::BlackmanHarris2,
+                    FixedSync::Both,
+                )
+                .unwrap();
+                let block_in = fft.input_frames_next();
+                let block_out = fft.output_frames_next();
+                let delay = fft.output_delay();
+                let expected_len = (len * to).div_ceil(from);
+                let blocks = (delay + expected_len).div_ceil(block_out);
+                let mut padded = input.clone();
+                padded.resize(blocks * block_in, 0.0);
+                let mut untrimmed = vec![0.0; blocks * block_out];
+                for (source, destination) in
+                    padded.chunks(block_in).zip(untrimmed.chunks_mut(block_out))
+                {
+                    let source = SequentialSlice::new(source, 1, block_in).unwrap();
+                    let mut destination =
+                        SequentialSlice::new_mut(destination, 1, block_out).unwrap();
+                    fft.process_into_buffer(&source, &mut destination, None)
+                        .unwrap();
+                }
+                let actual = resample_mono(&input, from, to).unwrap();
+                assert_eq!(actual.len(), expected_len);
+                assert_eq!(
+                    actual,
+                    untrimmed[delay..delay + expected_len],
+                    "{from}->{to}, len {len}"
+                );
+                assert!(actual.iter().any(|sample| sample.abs() > 0.01));
+            }
+        }
     }
 
     #[test]
@@ -1008,6 +1321,30 @@ mod tests {
         let reference = [0.0, 1.0, 0.5, 0.0];
         let candidate = [0.2, 0.1, 0.0, 1.0, 0.5, 0.0, -0.1];
         assert_eq!(sola_offset(&candidate, &reference, 4), 2);
+    }
+
+    #[test]
+    fn sola_offset_finds_quiet_overlap_after_loud_prefix() {
+        // A 15 ms overlap and 12 ms search at 48 kHz, as used by a capped
+        // 20 ms chunk. The matching quiet window stays above the silence guard.
+        let frame = 720;
+        let search = 576;
+        let mut state = 8_u32;
+        let mut sample = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as f32 / u32::MAX as f32 * 2.0 - 1.0
+        };
+        let reference: Vec<f32> = (0..frame).map(|_| sample() * 0.0004).collect();
+        let mut candidate: Vec<f32> = (0..search).map(|_| sample() * 0.8).collect();
+        candidate.extend_from_slice(&reference);
+        assert!(rms(&reference) > 1e-4);
+        assert_eq!(
+            sola_offset_with_threshold(&candidate, &reference, search, 1e-4),
+            search,
+            "the loud prefix must not mask the matching quiet overlap"
+        );
     }
 
     #[test]

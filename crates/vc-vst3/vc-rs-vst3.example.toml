@@ -31,6 +31,8 @@ f0_model = "/path/to/models/rmvpe/rmvpe.onnx"
 # "cpu" | "windowsml" | "windowsml-directml" | "windowsml-cpu" | "cuda" | "tensorrt"
 # Explicit Windows ML catalog EPs are also valid: "windowsml-nvtrtx",
 # "windowsml-qnn", "windowsml-openvino", "windowsml-migraphx", "windowsml-vitisai".
+# OpenVINO hardware: "windowsml-openvino-cpu", "windowsml-openvino-gpu",
+# "windowsml-openvino-npu". Missing hardware errors; ORT CPU op fallback remains.
 provider = "windowsml"
 # "high" | "normal". Applied only by the native TensorRT backend.
 gpu_priority = "high"
@@ -51,7 +53,8 @@ crossfade_ms = 85
 sola_search_ms = 12
 rvc_output_tail_discard_ms = 10
 extra_convert_ms = 100
-smoother = "sola"          # "sola" | "psola"
+# Advanced config-only choice; saved project/preset state takes precedence.
+smoother = "phase-vocoder"  # "sola" | "psola" | "phase-vocoder"
 
 # --- Volume handling ---
 volume_envelope = false

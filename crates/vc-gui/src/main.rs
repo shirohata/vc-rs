@@ -1,7 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,18 +12,21 @@ use vc_app::{
     AudioHost, DenoiserMode, EngineController, EngineState, F0Config, LiveParams, NoiseGateShaping,
     OutputDynamicsConfig, RealtimeConfig, Smoother, TelemetrySnapshot,
 };
-use vc_core::gpu::{list_cuda_devices, GpuDevice};
+#[cfg(not(test))]
+use vc_core::gpu::list_cuda_devices;
+use vc_core::gpu::GpuDevice;
 use vc_core::validation::CONVERSION_TIMING_LIMITS;
 use vc_core::Provider;
+
+mod model_setup;
+mod onboarding;
+mod ui_text;
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const TELEMETRY_REFRESH: Duration = Duration::from_millis(250);
 const GUI_CROSSFADE_MS: u32 = 85;
 const GUI_SOLA_SEARCH_MS: u32 = 12;
 const GUI_MIN_EXTRA_CONVERT_MS: u32 = 100;
-const RMS_HEALTHY_MIN: f32 = 0.01;
-const RMS_HEALTHY_MAX: f32 = 0.10;
-const RMS_HIGH_MAX: f32 = 0.25;
 const GPU_DEVICE_SELECTOR_AVAILABLE: bool = cfg!(any(feature = "cuda", feature = "tensorrt"));
 
 fn main() -> eframe::Result {
@@ -32,9 +35,24 @@ fn main() -> eframe::Result {
         .init();
     eframe::run_native(
         "vc-rs",
-        eframe::NativeOptions::default(),
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([880.0, 680.0])
+                .with_min_inner_size([520.0, 440.0]),
+            ..Default::default()
+        },
         Box::new(|cc| {
             install_system_japanese_font(&cc.egui_ctx);
+            let mut style = (*cc.egui_ctx.global_style()).clone();
+            style.spacing.item_spacing = egui::vec2(10.0, 10.0);
+            style.spacing.button_padding = egui::vec2(12.0, 7.0);
+            style
+                .text_styles
+                .insert(egui::TextStyle::Body, egui::FontId::proportional(16.0));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(16.0));
+            cc.egui_ctx.set_global_style(style);
             Ok(Box::new(VcGui::new()))
         }),
     )
@@ -120,9 +138,20 @@ fn system_japanese_font_candidates() -> Vec<(PathBuf, u32)> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct GuiSettings {
+    language: ui_text::Language,
+    setup_completed: bool,
+    // Skipping dismisses the tutorial without claiming models/audio were tested.
+    setup_skipped: bool,
+    tutorial: Option<onboarding::Progress>,
+    accepted_terms: Vec<String>,
     model: String,
     embedder: String,
+    // Descriptive package identity. The existing path stays authoritative,
+    // including for legacy/custom models and unknown future catalog entries.
+    embedder_package: Option<vc_models::Selection>,
     f0_model: String,
+    support_custom_mode: [String; 2],
+    support_custom_paths: [String; 2],
     provider: String,
     gpu_priority: String,
     gpu_device_id: u32,
@@ -135,15 +164,19 @@ struct GuiSettings {
     output_host: String,
     input_device: String,
     output_device: String,
+    recent_input_devices: Vec<String>,
+    recent_output_devices: Vec<String>,
     wasapi_input_exclusive: bool,
     wasapi_output_exclusive: bool,
     wasapi_buffer_ms: u32,
     chunk_ms: u32,
     crossfade_ms: u32,
     sola_search_ms: u32,
-    smoother: String,
     rvc_output_tail_discard_ms: u32,
     extra_convert_ms: u32,
+    // Config-only advanced choice. Keep it serialized so hiding the control
+    // preserves explicit choices made by older GUI versions.
+    smoother: String,
     f0_threshold: f32,
     silence_threshold: f32,
     pitch_shift: f32,
@@ -170,9 +203,17 @@ struct GuiSettings {
 impl Default for GuiSettings {
     fn default() -> Self {
         Self {
+            language: ui_text::Language::English,
+            setup_completed: false,
+            setup_skipped: false,
+            tutorial: None,
+            accepted_terms: Vec::new(),
             model: String::new(),
             embedder: String::new(),
+            embedder_package: None,
             f0_model: String::new(),
+            support_custom_mode: Default::default(),
+            support_custom_paths: Default::default(),
             provider: default_provider_name().to_string(),
             gpu_priority: "high".to_string(),
             gpu_device_id: 0,
@@ -180,15 +221,17 @@ impl Default for GuiSettings {
             output_host: default_host_token().to_string(),
             input_device: String::new(),
             output_device: String::new(),
+            recent_input_devices: Vec::new(),
+            recent_output_devices: Vec::new(),
             wasapi_input_exclusive: false,
             wasapi_output_exclusive: false,
             wasapi_buffer_ms: 0,
             chunk_ms: 500,
             crossfade_ms: GUI_CROSSFADE_MS,
             sola_search_ms: GUI_SOLA_SEARCH_MS,
-            smoother: "sola".to_string(),
             rvc_output_tail_discard_ms: 10,
             extra_convert_ms: 100,
+            smoother: "phase-vocoder".to_string(),
             f0_threshold: 0.3,
             silence_threshold: 0.0001,
             pitch_shift: 0.0,
@@ -231,8 +274,16 @@ impl GuiSettings {
         self.crossfade_ms = GUI_CROSSFADE_MS;
         self.sola_search_ms = GUI_SOLA_SEARCH_MS;
         self.extra_convert_ms = self.extra_convert_ms.max(GUI_MIN_EXTRA_CONVERT_MS);
-        if !provider_names().contains(&self.provider.as_str()) {
+        // Validate the persisted provider against what this build can run
+        // (compile-time), not the live picker list: a saved catalog EP stays
+        // valid even if the device's catalog does not list it right now.
+        if !Provider::from_name(&self.provider).is_some_and(Provider::available_in_build) {
             self.provider = default_provider_name().to_string();
+        }
+        if cfg!(feature = "windowsml") && self.provider == "cpu" {
+            // Both names use the same Windows ML runtime and CPU session.
+            // Canonicalize old settings so the single CPU option stays selected.
+            self.provider = "windowsml-cpu".into();
         }
         if !gpu_priority_names().contains(&self.gpu_priority.as_str()) {
             self.gpu_priority = "high".to_string();
@@ -255,7 +306,7 @@ impl GuiSettings {
             output_gain: self.output_gain,
             // Gate on/off rides the unified live path now, so toggling the
             // denoiser between off and noise-gate takes effect without a reload;
-            // rnnoise still needs a reload (it rebuilds a stateful denoiser).
+            // RNNoise/GTCRN use the separate prepared-denoiser control request.
             noise_gate_enabled: self.denoiser == "noise-gate",
             noise_gate_threshold: self.noise_gate_threshold,
         }
@@ -285,10 +336,12 @@ impl GuiSettings {
             chunk_ms: self.chunk_ms,
             crossfade_ms: GUI_CROSSFADE_MS,
             sola_search_ms: GUI_SOLA_SEARCH_MS,
-            smoother: if self.smoother == "psola" {
-                Smoother::Psola
-            } else {
-                Smoother::Sola
+            // Missing keys use the new default; explicit saved choices retain
+            // their behavior, including the legacy SOLA fallback for unknown values.
+            smoother: match self.smoother.as_str() {
+                "psola" => Smoother::Psola,
+                "phase-vocoder" => Smoother::PhaseVocoder,
+                _ => Smoother::Sola,
             },
             rvc_output_tail_discard_ms: self.rvc_output_tail_discard_ms,
             extra_convert_ms: self.extra_convert_ms,
@@ -339,36 +392,163 @@ struct VcGui {
     telemetry_updated_at: Instant,
     applied_chunk_ms: Option<u32>,
     gpu_devices: Arc<Mutex<GpuDeviceDiscovery>>,
+    openvino_devices: vc_core::openvino::DeviceDiscovery,
+    pth_convert: Option<PthConvert>,
+    model_download: Option<model_setup::Download>,
+    onboarding: onboarding::Onboarding,
+}
+
+/// State of the `.pth` → `.onnx` conversion dialog. The conversion itself
+/// runs on a named worker thread (same pattern as GPU discovery); the shared
+/// state is how the thread reports progress back to the UI.
+struct PthConvert {
+    source: PathBuf,
+    mode: vc_convert::ExportMode,
+    state: Arc<Mutex<PthConvertState>>,
+}
+
+#[derive(Clone)]
+enum PthConvertState {
+    Configuring,
+    Running { stage: &'static str },
+    Done { output: PathBuf },
+    Failed { error: String },
+}
+
+impl PthConvert {
+    fn new(source: PathBuf) -> Self {
+        Self {
+            source,
+            mode: vc_convert::ExportMode::Streaming,
+            state: Arc::new(Mutex::new(PthConvertState::Configuring)),
+        }
+    }
+
+    fn output_path(&self) -> PathBuf {
+        self.source.with_extension("onnx")
+    }
+
+    fn start(&self) {
+        let state = Arc::clone(&self.state);
+        let source = self.source.clone();
+        let options = vc_convert::ConvertOptions {
+            export_mode: self.mode,
+            ..Default::default()
+        };
+        if let Ok(mut current) = self.state.lock() {
+            *current = PthConvertState::Running {
+                stage: vc_convert::ProgressStage::ReadArchive.label(),
+            };
+        }
+        let spawned = std::thread::Builder::new()
+            .name("vc-gui-pth-convert".to_string())
+            .spawn(move || {
+                let progress_state = Arc::clone(&state);
+                let mut progress = move |stage: vc_convert::ProgressStage| {
+                    if let Ok(mut current) = progress_state.lock() {
+                        *current = PthConvertState::Running {
+                            stage: stage.label(),
+                        };
+                    }
+                };
+                let result = vc_convert::convert_pth_file(&source, &options, &mut progress);
+                if let Ok(mut current) = state.lock() {
+                    *current = match result {
+                        Ok(output) => PthConvertState::Done { output },
+                        Err(err) => PthConvertState::Failed {
+                            error: format!("{err:#}"),
+                        },
+                    };
+                }
+            });
+        if let Err(err) = spawned {
+            if let Ok(mut current) = self.state.lock() {
+                *current = PthConvertState::Failed {
+                    error: format!("failed to spawn conversion thread: {err}"),
+                };
+            }
+        }
+    }
+}
+
+fn is_pth_path(value: &str) -> bool {
+    Path::new(value)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pth"))
 }
 
 #[derive(Clone, Debug, Default)]
 struct GpuDeviceDiscovery {
+    #[cfg(not(test))]
     started: bool,
     devices: Option<Vec<GpuDevice>>,
     error: Option<String>,
 }
 
 impl VcGui {
+    fn language_picker(&mut self, ui: &mut egui::Ui) {
+        let previous = self.settings.language;
+        egui::ComboBox::new("language-picker", "Language / 言語")
+            .selected_text(match self.settings.language {
+                ui_text::Language::English => "English",
+                ui_text::Language::Japanese => "日本語",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut self.settings.language,
+                    ui_text::Language::English,
+                    "English",
+                );
+                ui.selectable_value(
+                    &mut self.settings.language,
+                    ui_text::Language::Japanese,
+                    "日本語",
+                );
+            });
+        ui_text::set_language(ui.ctx(), self.settings.language);
+        if previous != self.settings.language {
+            self.changed();
+        }
+    }
+
     fn new() -> Self {
         let (mut settings, ui_error) = load_settings();
         settings.normalize_gui_managed_settings();
+        let discovered = discover_support_models(&mut settings);
+        let onboarding = onboarding::Onboarding::new(&settings);
         let controller = EngineController::new(settings.live());
         let _ = controller.refresh_devices(settings.input_host(), settings.output_host());
         Self {
             controller,
             settings,
-            dirty_since: None,
+            dirty_since: discovered.then(Instant::now),
             ui_error,
             telemetry: TelemetrySnapshot::default(),
             telemetry_updated_at: Instant::now() - TELEMETRY_REFRESH,
             applied_chunk_ms: None,
             gpu_devices: Arc::new(Mutex::new(GpuDeviceDiscovery::default())),
+            openvino_devices: vc_core::openvino::DeviceDiscovery::default(),
+            pth_convert: None,
+            model_download: None,
+            onboarding,
         }
     }
 
     fn changed(&mut self) {
+        self.onboarding.observe_package_selection(&self.settings);
         self.dirty_since = Some(Instant::now());
-        self.controller.set_live_params(self.settings.live());
+        self.update_live_params();
+    }
+
+    fn update_live_params(&self) {
+        if !self.onboarding.active() {
+            // Method selection is controller-owned. A poll can miss an accepted
+            // Gate change, so echoing any GUI gate bit could undo that success.
+            self.controller.set_live_controls(self.settings.live());
+        } else {
+            // Model-free setup diagnostics retain the original live snapshot path.
+            self.controller.set_live_params(self.settings.live());
+        }
     }
 
     fn maybe_save(&mut self) {
@@ -376,396 +556,325 @@ impl VcGui {
             .dirty_since
             .is_some_and(|at| at.elapsed() >= SAVE_DEBOUNCE)
         {
-            self.dirty_since = None;
             if let Err(err) = save_settings(&self.settings) {
                 self.ui_error = Some(err);
+                self.dirty_since = Some(Instant::now());
+            } else {
+                self.dirty_since = None;
             }
         }
     }
 
     fn browse_into(&mut self, kind: ModelKind) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("ONNX model", &["onnx"])
-            .pick_file()
-        {
+        let lang = self.settings.language;
+        // Only the RVC slot accepts .pth: picking one opens the conversion
+        // dialog instead of storing the path (the engine only loads .onnx).
+        let dialog = match kind {
+            ModelKind::Rvc => rfd::FileDialog::new()
+                .add_filter(lang.text("RVC model"), &["onnx", "pth"])
+                .add_filter(lang.text("ONNX model"), &["onnx"])
+                .add_filter(lang.text("PyTorch checkpoint"), &["pth"]),
+            ModelKind::Embedder | ModelKind::F0 => {
+                rfd::FileDialog::new().add_filter(lang.text("ONNX model"), &["onnx"])
+            }
+        };
+        if let Some(path) = dialog.pick_file() {
+            if matches!(kind, ModelKind::Rvc) {
+                // A .pth choice stages conversion before changing model, so the
+                // ordinary selection snapshot cannot observe this intent yet.
+                self.onboarding.invalidate_package_application();
+            }
             let value = path.to_string_lossy().into_owned();
+            if matches!(kind, ModelKind::Rvc) && is_pth_path(&value) {
+                self.pth_convert = Some(PthConvert::new(path));
+                return;
+            }
             match kind {
                 ModelKind::Rvc => self.settings.model = value,
-                ModelKind::Embedder => self.settings.embedder = value,
+                ModelKind::Embedder => {
+                    self.settings.embedder = value;
+                    self.settings.support_custom_mode[0] = "custom".into();
+                }
                 ModelKind::F0 => self.settings.f0_model = value,
             }
             self.changed();
         }
     }
 
+    /// Render the `.pth` conversion dialog and apply its state transitions.
+    /// Actions mutate `self` after the window closure to keep borrows simple.
+    fn pth_convert_window(&mut self, ctx: &egui::Context) {
+        let lang = self.settings.language;
+        enum Action {
+            None,
+            Start,
+            Close,
+            Retry,
+            Accept(PathBuf),
+        }
+
+        let Some(convert) = &mut self.pth_convert else {
+            return;
+        };
+        let state = convert
+            .state
+            .lock()
+            .map(|state| state.clone())
+            .unwrap_or(PthConvertState::Configuring);
+        let mut action = Action::None;
+
+        egui::Window::new(lang.text("Convert .pth to ONNX"))
+            .id(egui::Id::new("pth-conversion"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| match &state {
+                PthConvertState::Configuring => {
+                    ui.label(format!(
+                        "{}: {}",
+                        lang.text("Source"),
+                        convert.source.display()
+                    ));
+                    let output = convert.output_path();
+                    ui.label(format!("{}: {}", lang.text("Output"), output.display()));
+                    if output.exists() {
+                        ui.small(lang.text("The existing file will be overwritten."));
+                    }
+                    egui::ComboBox::new("Export mode", lang.text("Export mode"))
+                        .selected_text(match convert.mode {
+                            vc_convert::ExportMode::Streaming => {
+                                lang.text("Streaming (recommended)")
+                            }
+                            vc_convert::ExportMode::Webui => lang.text("WebUI-compatible"),
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut convert.mode,
+                                vc_convert::ExportMode::Streaming,
+                                lang.text("Streaming (recommended)"),
+                            );
+                            ui.selectable_value(
+                                &mut convert.mode,
+                                vc_convert::ExportMode::Webui,
+                                lang.text("WebUI-compatible"),
+                            );
+                        });
+                    ui.small(lang.text(
+                        "Streaming exports carry NSF phase across chunks for the realtime engine.",
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button(lang.text("Convert")).clicked() {
+                            action = Action::Start;
+                        }
+                        if ui.button(lang.text("Cancel")).clicked() {
+                            action = Action::Close;
+                        }
+                    });
+                }
+                PthConvertState::Running { stage } => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label(lang.text(stage));
+                    });
+                    // Keep repainting so the worker thread's progress shows
+                    // without user input.
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                PthConvertState::Done { output } => {
+                    action = Action::Accept(output.clone());
+                }
+                PthConvertState::Failed { error } => {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                    ui.horizontal(|ui| {
+                        if ui.button(lang.text("Retry")).clicked() {
+                            action = Action::Retry;
+                        }
+                        if ui.button(lang.text("Close")).clicked() {
+                            action = Action::Close;
+                        }
+                    });
+                }
+            });
+
+        match action {
+            Action::None => {}
+            Action::Start => {
+                if let Some(convert) = &self.pth_convert {
+                    convert.start();
+                }
+            }
+            Action::Retry => {
+                if let Some(convert) = &self.pth_convert {
+                    if let Ok(mut state) = convert.state.lock() {
+                        *state = PthConvertState::Configuring;
+                    }
+                }
+            }
+            Action::Close => {
+                self.pth_convert = None;
+            }
+            Action::Accept(output) => {
+                self.settings.model = output.to_string_lossy().into_owned();
+                self.onboarding.model_check = None;
+                self.pth_convert = None;
+                self.changed();
+            }
+        }
+    }
+
     fn apply_or_start(&mut self) {
+        // Setup checks are transient UI state, not a prerequisite for Start.
+        // The shared engine validates actual files/runtime and reports failures here.
+        if !self.settings.passthrough
+            && (!model_setup::available(&self.settings.model)
+                || is_pth_path(&self.settings.model)
+                || !model_setup::available(&self.settings.embedder)
+                || !model_setup::available(&self.settings.f0_model))
+        {
+            self.ui_error =
+                Some("Choose a voice model and prepare the embedder / F0 model in Setup.".into());
+            return;
+        }
         self.controller.set_live_params(self.settings.live());
-        let chunk_ms = self.settings.chunk_ms;
+        #[cfg(not(test))]
+        let revision = self.controller.snapshot().0.session_revision + 1;
+        #[cfg(test)]
+        let revision = self.onboarding.effects.session_revision + 1;
         match self.settings.realtime().and_then(|config| {
-            self.controller
-                .apply_config(config)
-                .map_err(|e| format!("{e:#}"))
+            #[cfg(not(test))]
+            {
+                self.controller
+                    .apply_config(config)
+                    .map_err(|e| format!("{e:#}"))
+            }
+            #[cfg(test)]
+            {
+                let _ = config;
+                self.onboarding.effects.start_requests += 1;
+                self.onboarding
+                    .effects
+                    .start_error
+                    .clone()
+                    .map_or(Ok(()), Err)
+            }
         }) {
             Ok(()) => {
                 self.ui_error = None;
-                self.applied_chunk_ms = Some(chunk_ms);
+                // This Apply already contains the latest runtime selections;
+                // discard deferred edits belonging to the previous snapshot.
+                self.onboarding.normal.deferred_runtime = Default::default();
+                self.onboarding.normal.requested = Some(self.settings.clone());
+                self.onboarding.normal.expected_revision = revision;
             }
             Err(err) => self.ui_error = Some(err),
         }
     }
 
     fn stop(&mut self) {
-        if let Err(err) = self.controller.stop() {
+        #[cfg(not(test))]
+        let result = self.controller.stop().map_err(|err| format!("{err:#}"));
+        #[cfg(test)]
+        let result = {
+            self.onboarding.effects.stop_requests += 1;
+            self.onboarding
+                .effects
+                .stop_error
+                .clone()
+                .map_or(Ok(()), Err)
+        };
+        if let Err(err) = result {
             self.ui_error = Some(format!("{err:#}"));
         } else {
+            self.ui_error = None;
             self.applied_chunk_ms = None;
+            self.onboarding.normal.requested = None;
+            self.onboarding.normal.applied = None;
+            self.onboarding.normal.requested_runtime = None;
+            self.onboarding.normal.deferred_runtime = Default::default();
+        }
+    }
+
+    // Shared by eframe and the headless fixture so scrolling and error placement
+    // cannot drift. Lifecycle I/O (autosave, telemetry polling) stays in App::ui.
+    fn screen_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        status: &vc_app::EngineStatusSnapshot,
+        devices: &vc_app::DeviceList,
+    ) {
+        ui_text::set_language(ui.ctx(), self.settings.language);
+        self.poll_embedder_package();
+        self.pth_convert_window(ui.ctx());
+        if self.onboarding.active() {
+            if let Some(error) = &self.ui_error {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    ui_text::diagnostic_message(self.settings.language, error),
+                );
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                self.download_status(ui);
+                self.onboarding_ui(ui, status, devices);
+            });
+        } else {
+            self.basic_ui(ui, status, devices);
         }
     }
 }
 
 impl eframe::App for VcGui {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop();
+        if self.dirty_since.is_some() {
+            if let Err(error) = save_settings(&self.settings) {
+                eprintln!("Failed to save settings on exit: {error}");
+            }
+        }
+    }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.maybe_save();
-        let (status, latest_telemetry, devices) = self.controller.snapshot();
-        if self.telemetry_updated_at.elapsed() >= TELEMETRY_REFRESH {
-            self.telemetry = latest_telemetry;
-            self.telemetry_updated_at = Instant::now();
-        }
-        let telemetry = self.telemetry;
-        ui.heading("vc-rs Standalone");
-        ui.horizontal(|ui| {
-            ui.label(format!(
-                "Status: {:?} - {}",
-                status.state,
-                friendly_status_message(&status.message)
-            ));
-            if status.state == EngineState::Running {
-                ui.label(format!(
-                    "{} Hz -> {} Hz",
-                    status.input_sample_rate, status.output_sample_rate
-                ));
-            }
-        });
-        if let Some(detail) = &status.detail {
-            egui::CollapsingHeader::new("Error details")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.monospace(detail);
-                });
-        }
-        if let Some(error) = &self.ui_error {
-            ui.colored_label(egui::Color32::LIGHT_RED, error);
-        }
-        if let Some(error) = &devices.error {
-            ui.colored_label(egui::Color32::LIGHT_RED, error);
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Apply / Start").clicked() {
-                self.apply_or_start();
-            }
-            if ui.button("Stop").clicked() {
-                self.stop();
-            }
-            let passthrough_enabled =
-                status.state != EngineState::Running || status.passthrough_live_switchable;
-            if ui
-                .add_enabled(
-                    passthrough_enabled,
-                    egui::Checkbox::new(&mut self.settings.passthrough, "Passthrough"),
-                )
-                .changed()
-            {
-                self.controller.set_passthrough(self.settings.passthrough);
-                self.changed();
-            }
-        });
-        if status.state == EngineState::Running && !status.passthrough_live_switchable {
-            ui.label("Live passthrough switching requires all three models; Apply / Start after selecting them.");
-        }
-        ui.separator();
-
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let mut changed = false;
-            ui.heading("Models");
-            let rvc_info = if !self.settings.model.trim().is_empty() {
-                vc_core::inspect_rvc_model(PathBuf::from(&self.settings.model).as_path()).ok()
-            } else {
-                None
-            };
-            let is_f0_disabled = rvc_info.as_ref().map_or(false, |info| !info.has_pitch);
-            let is_f0_enabled = rvc_info.as_ref().map_or(false, |info| info.has_pitch);
-
-            if is_f0_enabled {
-                ui.label(
-                    egui::RichText::new("✔ RVC Model: F0 Enabled (RMVPE pitch guidance required)")
-                        .color(egui::Color32::from_rgb(100, 220, 100)),
-                );
-            } else if is_f0_disabled {
-                ui.label(
-                    egui::RichText::new("ℹ RVC Model: F0 Disabled (Speech / pitch-less; RMVPE optional)")
-                        .color(egui::Color32::from_rgb(100, 180, 255)),
-                );
-            }
-
-            let (path_changed, browse_clicked) =
-                model_path_control(ui, "RVC model", &mut self.settings.model);
-            changed |= path_changed;
-            if browse_clicked {
-                self.browse_into(ModelKind::Rvc);
-            }
-            let (path_changed, browse_clicked) =
-                model_path_control(ui, "Embedder", &mut self.settings.embedder);
-            changed |= path_changed;
-            if browse_clicked {
-                self.browse_into(ModelKind::Embedder);
-            }
-
-            let f0_label = if is_f0_enabled {
-                "F0 model (RMVPE) *Required"
-            } else if is_f0_disabled {
-                "F0 model (RMVPE) (Optional)"
-            } else {
-                "F0 model (RMVPE)"
-            };
-
-            let (path_changed, browse_clicked) =
-                model_path_control(ui, f0_label, &mut self.settings.f0_model);
-            changed |= path_changed;
-            if browse_clicked {
-                self.browse_into(ModelKind::F0);
-            }
-
-            egui::ComboBox::from_label("Provider")
-                .selected_text(&self.settings.provider)
-                .show_ui(ui, |ui| {
-                    for provider in provider_names() {
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.settings.provider,
-                                provider.to_string(),
-                                *provider,
-                            )
-                            .changed();
-                    }
-                });
-            // GPU priority now applies to every backend: a process-wide Windows
-            // GPU scheduling priority class (set on engine start) plus, on the
-            // TensorRT path, a CUDA stream priority. So it's shown for all builds.
-            egui::ComboBox::from_label("GPU Priority")
-                .selected_text(&self.settings.gpu_priority)
-                .show_ui(ui, |ui| {
-                    for priority in gpu_priority_names() {
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.settings.gpu_priority,
-                                priority.to_string(),
-                                *priority,
-                            )
-                            .changed();
-                    }
-                });
-            if gpu_device_selector_visible(&self.settings.provider) {
-                ensure_gpu_device_discovery(&self.gpu_devices);
-                changed |=
-                    gpu_device_control(ui, &mut self.settings.gpu_device_id, &self.gpu_devices);
-            }
-
-            ui.separator();
-            ui.heading("Audio");
-            // Host selectors only matter when more than one host is available on
-            // this platform/build (e.g. WASAPI + ASIO). A changed host re-enumerates
-            // devices for that direction and marks the config dirty (applies on
-            // restart).
-            let mut host_changed = false;
-            if gui_host_names().len() > 1 {
-                backend_combo(
-                    ui,
-                    "Input backend",
-                    &mut self.settings.input_host,
-                    &mut host_changed,
-                );
-                backend_combo(
-                    ui,
-                    "Output backend",
-                    &mut self.settings.output_host,
-                    &mut host_changed,
-                );
-                ui.label(
-                    "ASIO uses one driver for both directions; pick the same device for input and output.",
-                );
-            }
-            if ui.button("Refresh devices").clicked() || host_changed {
-                let _ = self
-                    .controller
-                    .refresh_devices(self.settings.input_host(), self.settings.output_host());
-            }
-            changed |= host_changed;
-            device_combo(
-                ui,
-                "Input device",
-                &mut self.settings.input_device,
-                &devices.inputs,
-                &mut changed,
-            );
-            device_combo(
-                ui,
-                "Output device",
-                &mut self.settings.output_device,
-                &devices.outputs,
-                &mut changed,
-            );
-
-            ui.separator();
-            ui.heading("Engine configuration (Apply to restart)");
-            changed |= ui
-                .add(
-                    egui::Slider::new(
-                        &mut self.settings.chunk_ms,
-                        CONVERSION_TIMING_LIMITS.min_chunk_ms
-                            ..=CONVERSION_TIMING_LIMITS.max_chunk_ms,
-                    )
-                    .text("Chunk ms"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(
-                        &mut self.settings.extra_convert_ms,
-                        GUI_MIN_EXTRA_CONVERT_MS..=CONVERSION_TIMING_LIMITS.max_extra_convert_ms,
-                    )
-                    .text("Extra convert ms"),
-                )
-                .changed();
-
-            ui.separator();
-            ui.heading("Live parameters");
-            if is_f0_disabled {
-                ui.add_enabled_ui(false, |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut self.settings.pitch_shift, -24.0..=24.0)
-                            .text("Pitch shift (N/A for F0-disabled model)"),
-                    );
-                });
-            } else {
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.settings.pitch_shift, -24.0..=24.0)
-                            .text("Pitch shift"),
-                    )
-                    .changed();
-            }
-            changed |= ui
-                .add(egui::Slider::new(&mut self.settings.speaker_id, 0..=255).text("Speaker ID"))
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut self.settings.input_gain, 0.0..=12.0).text("Input gain"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut self.settings.output_gain, 0.0..=12.0)
-                        .text("Output gain"),
-                )
-                .changed();
-            egui::ComboBox::from_label("Input denoiser")
-                .selected_text(&self.settings.denoiser)
-                .show_ui(ui, |ui| {
-                    for denoiser in denoiser_names() {
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.settings.denoiser,
-                                denoiser.to_string(),
-                                *denoiser,
-                            )
-                            .changed();
-                    }
-                });
-            if self.settings.denoiser == "noise-gate" {
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.settings.noise_gate_threshold, 0.0001..=0.5)
-                            .logarithmic(true)
-                            .text("Gate threshold"),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.settings.noise_gate_attack_ms, 0.0..=200.0)
-                            .text("Gate attack (ms)"),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.settings.noise_gate_release_ms, 0.0..=1000.0)
-                            .text("Gate release (ms)"),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.settings.noise_gate_floor, 0.0..=1.0)
-                            .text("Gate floor"),
-                    )
-                    .changed();
-            }
-            // GTCRN model dir is reload-scoped (the denoiser is built at load),
-            // matching the staged-settings convention for model paths.
-            if self.settings.denoiser == "gtcrn" {
-                ui.horizontal(|ui| {
-                    ui.label("GTCRN model dir");
-                    changed |= ui
-                        .text_edit_singleline(&mut self.settings.gtcrn_model_dir)
-                        .changed();
-                    if ui.button("Browse…").clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            self.settings.gtcrn_model_dir = dir.to_string_lossy().into_owned();
-                            changed = true;
-                        }
-                    }
-                });
-            }
-            if changed {
-                self.changed();
-            }
-            ui.separator();
-            ui.heading("Telemetry");
-            egui::Grid::new("telemetry").show(ui, |ui| {
-                let inference_ms = telemetry.inference_us.saturating_add(500) / 1_000;
-                let inference_color = (status.state == EngineState::Running)
-                    .then(|| {
-                        self.applied_chunk_ms
-                            .and_then(|chunk_ms| inference_color(telemetry.inference_us, chunk_ms))
-                    })
-                    .flatten();
-                if let Some(color) = inference_color {
-                    colored_metric(ui, "Inference", format!("{inference_ms} ms"), color);
-                } else {
-                    metric(ui, "Inference", format!("{inference_ms} ms"));
+        if ui.ctx().input(|i| i.viewport().close_requested()) && self.dirty_since.is_some() {
+            match save_settings(&self.settings) {
+                Ok(()) => self.dirty_since = None,
+                Err(error) => {
+                    self.ui_error = Some(error);
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
-                rms_metric(ui, "Input RMS", telemetry.input_rms);
-                rms_metric(ui, "Output RMS", telemetry.output_rms);
-                metric(ui, "Input overruns", telemetry.input_overruns);
-                metric(ui, "Output underruns", telemetry.output_underruns);
-                metric(
-                    ui,
-                    "Dropped output samples",
-                    telemetry.output_dropped_samples,
-                );
-                metric(
-                    ui,
-                    "Output buffered samples",
-                    telemetry.output_buffer_samples,
-                );
+            }
+        }
+        egui::Frame::new()
+            .fill(ui.visuals().panel_fill)
+            .inner_margin(20)
+            .show(ui, |ui| {
+                self.maybe_save();
+                let (status, latest, devices) = self.controller.snapshot();
+                if self.telemetry_updated_at.elapsed() >= TELEMETRY_REFRESH {
+                    self.telemetry = latest;
+                    self.telemetry_updated_at = Instant::now();
+                }
+                self.screen_ui(ui, &status, &devices);
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
             });
-        });
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+}
+
+fn format_content_delay(samples: Option<u64>, output_rate: u32) -> String {
+    match (samples, output_rate) {
+        (Some(samples), rate) if rate > 0 => {
+            format!("{:.2} ms", samples as f64 * 1000.0 / rate as f64)
+        }
+        _ => "Unknown".to_string(),
     }
 }
 
 fn gpu_device_selector_visible(provider: &str) -> bool {
-    GPU_DEVICE_SELECTOR_AVAILABLE && matches!(provider, "cuda" | "tensorrt")
+    // Capability lives on `Provider`; parse the stored string and ask it, so the
+    // GUI and VST3 can't drift from the engine's notion of a GPU backend.
+    GPU_DEVICE_SELECTOR_AVAILABLE
+        && Provider::from_name(provider).is_some_and(Provider::shows_gpu_device_selector)
 }
 
+#[cfg(not(test))]
 fn ensure_gpu_device_discovery(discovery: &Arc<Mutex<GpuDeviceDiscovery>>) {
     if let Ok(mut current) = discovery.lock() {
         if current.started {
@@ -808,14 +917,19 @@ fn gpu_device_control(
     selected_id: &mut u32,
     discovery: &Mutex<GpuDeviceDiscovery>,
 ) -> bool {
+    let lang = ui_text::language(ui);
     let discovery = discovery
         .lock()
         .map(|value| value.clone())
         .unwrap_or_default();
     if let Some(devices) = discovery.devices {
-        let selected_text = gpu_device_label(*selected_id, &devices);
+        let selected_text = if devices.iter().any(|device| device.id == *selected_id) {
+            gpu_device_label(*selected_id, &devices)
+        } else {
+            format!("{} {}", lang.text("Unavailable: device"), selected_id)
+        };
         let mut changed = false;
-        egui::ComboBox::from_label("GPU Device")
+        egui::ComboBox::new("GPU Device", lang.text("GPU Device"))
             .selected_text(selected_text)
             .show_ui(ui, |ui| {
                 for device in devices {
@@ -833,14 +947,14 @@ fn gpu_device_control(
         let changed = ui
             .add(
                 egui::DragValue::new(selected_id)
-                    .prefix("GPU Device ID: ")
+                    .prefix(lang.text("GPU Device ID: "))
                     .range(0..=i32::MAX as u32),
             )
             .changed();
-        ui.small(format!("GPU enumeration failed: {error}"));
+        ui.small(format!("{}: {error}", lang.text("GPU enumeration failed")));
         changed
     } else {
-        ui.label("Detecting CUDA devices...");
+        ui.label(lang.text("Detecting CUDA devices..."));
         false
     }
 }
@@ -860,10 +974,11 @@ enum ModelKind {
 }
 
 fn model_path_control(ui: &mut egui::Ui, label: &str, value: &mut String) -> (bool, bool) {
+    let lang = ui_text::language(ui);
     let browse_clicked = ui
         .horizontal(|ui| {
             ui.label(label);
-            ui.button("Browse").clicked()
+            ui.button(lang.text("Browse")).clicked()
         })
         .inner;
     let available_width = ui.available_width();
@@ -874,9 +989,12 @@ fn model_path_control(ui: &mut egui::Ui, label: &str, value: &mut String) -> (bo
 }
 
 fn backend_combo(ui: &mut egui::Ui, label: &str, value: &mut String, changed: &mut bool) {
+    let lang = ui_text::language(ui);
     // The stored value stays a canonical cpal HostId token (`wasapi`/`asio`/...)
     // for config + mapping stability; only the shown text is user-facing.
-    egui::ComboBox::from_label(label)
+    egui::ComboBox::new(label, lang.text(label))
+        .width((ui.available_width() - 120.0).clamp(90.0, 280.0))
+        .truncate()
         .selected_text(gui_host_label(value))
         .show_ui(ui, |ui| {
             for name in gui_host_names() {
@@ -892,50 +1010,83 @@ fn device_combo(
     label: &str,
     value: &mut String,
     names: &[String],
+    recent: &mut Vec<String>,
     changed: &mut bool,
+    show_label: bool,
 ) {
-    egui::ComboBox::from_label(label)
-        .selected_text(if value.is_empty() {
-            "System default"
-        } else {
-            value.as_str()
-        })
-        .show_ui(ui, |ui| {
-            *changed |= ui
-                .selectable_value(value, String::new(), "System default")
-                .changed();
-            for name in names {
-                *changed |= ui.selectable_value(value, name.clone(), name).changed();
+    let lang = ui_text::language(ui);
+    let combo = if show_label {
+        egui::ComboBox::new(label, lang.text(label))
+    } else {
+        egui::ComboBox::from_id_salt(label)
+    };
+    // An empty value resolves the system default when streams open; only explicit device names
+    // can be missing from the latest enumeration. Preserve the saved selection.
+    let missing = !value.is_empty() && !names.contains(value);
+    let mut selected = egui::RichText::new(if value.is_empty() {
+        lang.text("System default")
+    } else {
+        value.as_str()
+    });
+    if missing {
+        selected = selected.color(egui::Color32::LIGHT_RED);
+    }
+    let mut picked = None;
+    combo.selected_text(selected).show_ui(ui, |ui| {
+        *changed |= ui
+            .selectable_value(value, String::new(), lang.text("System default"))
+            .changed();
+        let available_recent: Vec<_> = recent
+            .iter()
+            .filter(|name| !name.is_empty() && names.contains(name))
+            .take(3)
+            .collect();
+        for name in &available_recent {
+            let response = ui.selectable_value(value, (*name).clone(), name.as_str());
+            *changed |= response.changed();
+            if response.clicked() {
+                picked = Some((*name).clone());
             }
-        });
+        }
+        if !available_recent.is_empty() {
+            ui.separator();
+        }
+        for name in names.iter().filter(|name| !available_recent.contains(name)) {
+            let response = ui.selectable_value(value, name.clone(), name);
+            *changed |= response.changed();
+            if response.clicked() {
+                picked = Some(name.clone());
+            }
+        }
+    });
+    // Update after rendering: selecting closes the popup, so its rows never move
+    // beneath the pointer. Disconnected names stay in history for reconnection.
+    if let Some(name) = picked {
+        remember_device(recent, name);
+        *changed = true;
+    }
+}
+
+fn remember_device(recent: &mut Vec<String>, name: String) {
+    if name.is_empty() {
+        return;
+    }
+    recent.retain(|previous| previous != &name && !previous.is_empty());
+    recent.insert(0, name);
+    recent.truncate(3);
 }
 
 fn metric(ui: &mut egui::Ui, label: &str, value: impl ToString) {
-    ui.label(label);
-    ui.monospace(value.to_string());
+    let lang = ui_text::language(ui);
+    ui.label(lang.text(label));
+    ui.monospace(lang.text(&value.to_string()));
     ui.end_row();
 }
 
 fn colored_metric(ui: &mut egui::Ui, label: &str, value: impl ToString, color: egui::Color32) {
-    ui.colored_label(color, label);
+    ui.colored_label(color, ui_text::language(ui).text(label));
     ui.colored_label(color, egui::RichText::new(value.to_string()).monospace());
     ui.end_row();
-}
-
-fn rms_metric(ui: &mut egui::Ui, label: &str, rms: f32) {
-    colored_metric(ui, label, format!("{rms:.6}"), rms_color(rms));
-}
-
-fn rms_color(rms: f32) -> egui::Color32 {
-    if !rms.is_finite() || rms > RMS_HIGH_MAX {
-        egui::Color32::LIGHT_RED
-    } else if rms < RMS_HEALTHY_MIN {
-        egui::Color32::GRAY
-    } else if rms > RMS_HEALTHY_MAX {
-        egui::Color32::YELLOW
-    } else {
-        egui::Color32::LIGHT_GREEN
-    }
 }
 
 fn inference_color(inference_us: u64, chunk_ms: u32) -> Option<egui::Color32> {
@@ -964,6 +1115,31 @@ fn settings_path() -> Result<PathBuf, String> {
         .ok_or_else(|| "APPDATA is not set; GUI settings cannot be persisted".to_string())
 }
 
+fn discover_support_models(settings: &mut GuiSettings) -> bool {
+    let mut roots = Vec::new();
+    if let Ok(dir) = model_setup::cache_dir() {
+        roots.push(dir);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            roots.push(parent.join("assets"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.join("assets"));
+    }
+    // Discovery fills legacy/unconfigured slots, never substitutes a reference
+    // embedder for an explicitly selected missing package or Custom file.
+    let embedder =
+        !matches!(
+            settings.support_custom_mode[0].as_str(),
+            "package" | "custom"
+        ) && model_setup::discover(&mut settings.embedder, model_setup::MODELS[0].file, &roots);
+    let f0 = model_setup::discover(&mut settings.f0_model, model_setup::MODELS[1].file, &roots);
+    let gtcrn = model_setup::discover_gtcrn(&mut settings.gtcrn_model_dir, &roots);
+    embedder || f0 || gtcrn
+}
+
 fn load_settings() -> (GuiSettings, Option<String>) {
     let Ok(path) = settings_path() else {
         return (
@@ -972,7 +1148,7 @@ fn load_settings() -> (GuiSettings, Option<String>) {
         );
     };
     if !path.exists() {
-        return (GuiSettings::default(), None);
+        return (GuiSettings::new_user(), None);
     }
     match fs::read_to_string(&path)
         .map_err(|e| e.to_string())
@@ -988,24 +1164,42 @@ fn load_settings() -> (GuiSettings, Option<String>) {
 
 fn save_settings(settings: &GuiSettings) -> Result<(), String> {
     let path = settings_path()?;
+    save_settings_at(settings, &path)
+}
+
+fn save_settings_at(settings: &GuiSettings, path: &Path) -> Result<(), String> {
+    use std::io::Write;
     fs::create_dir_all(path.parent().unwrap())
         .map_err(|e| format!("Failed to create settings directory: {e}"))?;
     let text = toml::to_string_pretty(settings)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-    fs::write(&path, text).map_err(|e| format!("Failed to save {}: {e}", path.display()))
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let temporary = path.with_extension(format!("{}.{nonce}.tmp", std::process::id()));
+    // A failed write must not destroy the previous tutorial/consent record.
+    // Rename is on the same filesystem and happens only after flush succeeds.
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map_err(|e| format!("Failed to save {}: {e}", path.display()))
 }
 
 fn parse_provider(value: &str) -> Result<Provider, String> {
-    match value {
-        "cpu" => Ok(Provider::Cpu),
-        "cuda" => Ok(Provider::Cuda),
-        "tensorrt" => Ok(Provider::TensorRt),
-        "windowsml" => Ok(Provider::WindowsMl),
-        "windowsml-cpu" => Ok(Provider::WindowsMlCpu),
-        "windowsml-directml" => Ok(Provider::WindowsMlDirectMl),
-        "windowsml-nvtrtx" => Ok(Provider::WindowsMlNvTensorRtRtx),
-        _ => Err(format!("Unsupported provider: {value}")),
-    }
+    // Shared parser (canonical names + aliases) so the GUI accepts exactly what
+    // the CLI and VST3 do, including the windowsml catalog EPs this used to omit.
+    Provider::from_name(value).ok_or_else(|| format!("Unsupported provider: {value}"))
 }
 
 fn parse_gpu_priority(value: &str) -> Result<vc_core::model_rvc::GpuPriority, String> {
@@ -1113,46 +1307,41 @@ fn gpu_priority_names() -> &'static [&'static str] {
     &["high", "normal"]
 }
 
-fn provider_names() -> &'static [&'static str] {
-    &[
-        #[cfg(not(all(feature = "tensorrt", not(feature = "windowsml"))))]
-        "cpu",
-        #[cfg(feature = "cuda")]
-        "cuda",
-        #[cfg(feature = "tensorrt")]
-        "tensorrt",
-        #[cfg(feature = "windowsml")]
-        "windowsml",
-        #[cfg(feature = "windowsml")]
-        "windowsml-cpu",
-        #[cfg(feature = "windowsml")]
-        "windowsml-directml",
-        #[cfg(feature = "windowsml")]
-        "windowsml-nvtrtx",
-    ]
+// Shared with the CLI/VST3 via `vc_core::default_provider`, rendered as the
+// config string the dropdown stores.
+fn default_provider_name() -> &'static str {
+    vc_core::default_provider().label()
 }
 
-#[cfg(all(feature = "windowsml", not(feature = "tensorrt")))]
-fn default_provider_name() -> &'static str {
-    "windowsml"
-}
-
-#[cfg(all(feature = "tensorrt", not(feature = "windowsml")))]
-fn default_provider_name() -> &'static str {
-    "tensorrt"
-}
-
-#[cfg(not(any(
-    all(feature = "windowsml", not(feature = "tensorrt")),
-    all(feature = "tensorrt", not(feature = "windowsml")),
-)))]
-fn default_provider_name() -> &'static str {
-    "cpu"
+fn gui_provider_visible(provider: Provider) -> bool {
+    !(cfg!(feature = "windowsml") && provider == Provider::Cpu)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_history_survives_restart_and_keeps_three_unique_selections() {
+        let mut settings: GuiSettings = toml::from_str("input_device = 'Old mic'").unwrap();
+        assert!(settings.recent_input_devices.is_empty());
+        for name in ["A", "B", "C", "D", "B", ""] {
+            remember_device(&mut settings.recent_input_devices, name.into());
+        }
+        remember_device(&mut settings.recent_output_devices, "Speaker".into());
+        let restored: GuiSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.recent_input_devices, ["B", "D", "C"]);
+        assert_eq!(restored.recent_output_devices, ["Speaker"]);
+    }
+
+    #[test]
+    fn content_delay_display_keeps_unknown_distinct_from_zero() {
+        assert_eq!(format_content_delay(None, 48_000), "Unknown");
+        assert_eq!(format_content_delay(Some(240), 0), "Unknown");
+        assert_eq!(format_content_delay(Some(0), 48_000), "0.00 ms");
+        assert_eq!(format_content_delay(Some(240), 48_000), "5.00 ms");
+        assert_eq!(format_content_delay(Some(1323), 44_100), "30.00 ms");
+    }
 
     #[test]
     fn settings_toml_ignores_unknown_fields() {
@@ -1263,6 +1452,25 @@ passthrough = true
     }
 
     #[test]
+    fn smoother_defaults_only_when_missing_and_preserves_saved_choices() {
+        for (source, expected) in [
+            ("", Smoother::PhaseVocoder),
+            ("smoother = 'sola'", Smoother::Sola),
+            ("smoother = 'psola'", Smoother::Psola),
+            ("smoother = 'phase-vocoder'", Smoother::PhaseVocoder),
+            ("smoother = 'unknown'", Smoother::Sola),
+        ] {
+            let mut settings: GuiSettings = toml::from_str(source).unwrap();
+            settings.normalize_gui_managed_settings();
+            assert_eq!(settings.realtime().unwrap().smoother, expected);
+            let saved = toml::to_string(&settings).unwrap();
+            let restored: GuiSettings = toml::from_str(&saved).unwrap();
+            assert_eq!(restored.smoother, settings.smoother);
+            assert_eq!(restored.realtime().unwrap().smoother, expected);
+        }
+    }
+
+    #[test]
     fn normalization_removes_hidden_unsafe_gui_settings() {
         let mut settings = GuiSettings {
             // An unsupported/edited host token clamps to the platform default.
@@ -1289,6 +1497,25 @@ passthrough = true
     }
 
     #[test]
+    fn persisted_chunk_is_preserved_and_rejected_when_off_rvc_frame_grid() {
+        let mut settings = GuiSettings {
+            model: "rvc.onnx".to_string(),
+            embedder: "embedder.onnx".to_string(),
+            f0_model: "f0.onnx".to_string(),
+            chunk_ms: 25,
+            ..Default::default()
+        };
+        settings.normalize_gui_managed_settings();
+        assert_eq!(settings.chunk_ms, 25);
+        let config = settings.realtime().unwrap();
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("multiple of 10"));
+    }
+
+    #[test]
     fn gui_realtime_rejects_extra_convert_below_gui_minimum() {
         let settings = GuiSettings {
             extra_convert_ms: GUI_MIN_EXTRA_CONVERT_MS - 1,
@@ -1302,23 +1529,16 @@ passthrough = true
     #[cfg(all(feature = "tensorrt", not(feature = "windowsml")))]
     #[test]
     fn tensorrt_only_gui_removes_cpu_provider() {
-        assert!(!provider_names().contains(&"cpu"));
+        // CPU has no ORT in the tensorrt-only build, so it is neither selectable
+        // nor a valid persisted provider.
+        assert!(!vc_core::selectable_providers().contains(&Provider::Cpu));
+        assert!(!Provider::Cpu.available_in_build());
         let mut settings = GuiSettings {
             provider: "cpu".to_string(),
             ..GuiSettings::default()
         };
         settings.normalize_gui_managed_settings();
         assert_eq!(settings.provider, "tensorrt");
-    }
-
-    #[test]
-    fn rms_colors_distinguish_silence_healthy_and_excessive_levels() {
-        assert_eq!(rms_color(0.0), egui::Color32::GRAY);
-        assert_eq!(rms_color(0.005), egui::Color32::GRAY);
-        assert_eq!(rms_color(0.03), egui::Color32::LIGHT_GREEN);
-        assert_eq!(rms_color(0.15), egui::Color32::YELLOW);
-        assert_eq!(rms_color(0.30), egui::Color32::LIGHT_RED);
-        assert_eq!(rms_color(f32::NAN), egui::Color32::LIGHT_RED);
     }
 
     #[test]

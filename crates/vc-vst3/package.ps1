@@ -20,9 +20,9 @@
 
     Toolchain note: the tensorrt build compiles native code that needs the
     matching CUDA/TensorRT toolchain reachable (e.g. dot-source
-    scripts\activate.ps1 first). This script does not modify your environment;
-    set it up before running so the tensorrt (CUDA 13.x / TensorRT) build links
-    correctly.
+    scripts\activate.ps1 first). For TensorRT this script resolves the SDK before
+    building and sets matching environment variables and DLL paths for all
+    child processes.
 
 .PARAMETER Variant
     Which backend package to build: windowsml (default) or tensorrt.
@@ -134,6 +134,13 @@ $bundleFeatureArgs = switch ($Variant) {
     'tensorrt' { @('--no-default-features', '--features', 'tensorrt') }
 }
 
+# Pin one complete SDK for the main binaries, helper, and runtime collection.
+if ($Variant -eq 'tensorrt') {
+    . (Join-Path $repoRoot 'scripts\tensorrt-sdk.ps1')
+    $sdkSelection = Initialize-TensorRtPackageSdk -RepoRoot $repoRoot -TensorRtBin $TensorRtBin
+    $TensorRtBin = $sdkSelection.TensorRtBin
+}
+
 Push-Location $repoRoot
 try {
     # 1. Build the bundle into a CLEAN target\bundled. We wipe it first on every
@@ -196,6 +203,16 @@ try {
     $stagedBundle = Join-Path $staging $installBundleName
     Copy-Item -Path $rawVst3 -Destination $stagedBundle -Recurse -Force
 
+    # Windows VST3 hosts derive the module filename from the outer bundle name.
+    # Renaming only the directory produces an "Invalid Module" in Steinberg's
+    # validator, even when every TensorRT DLL is present beside the binary.
+    foreach ($archDir in (Get-ChildItem -LiteralPath (Join-Path $stagedBundle 'Contents') -Directory |
+            Where-Object { $_.Name -like '*-win' })) {
+        $rawModule = Join-Path $archDir.FullName 'vc-vst3.vst3'
+        if (-not (Test-Path -LiteralPath $rawModule -PathType Leaf)) { throw "Missing VST3 module: $rawModule" }
+        Rename-Item -LiteralPath $rawModule -NewName $installBundleName
+    }
+
     # 4. Populate the STAGED bundle with the variant's runtime DLLs + licenses,
     #    forwarding only the parameters the caller actually supplied. -BundleName
     #    points the populate script at the variant-named staged bundle instead of
@@ -210,6 +227,11 @@ try {
     }
     foreach ($name in $forwardable) {
         if ($PSBoundParameters.ContainsKey($name)) { $forward[$name] = $PSBoundParameters[$name] }
+    }
+    # Forward the resolved absolute paths, not the original relative overrides;
+    # Push-Location and helper subprocesses must see the exact SDK used to build.
+    if ($Variant -eq 'tensorrt') {
+        $forward['TensorRtBin'] = $sdkSelection.TensorRtBin
     }
     # BuilderExe may have been resolved above rather than passed in.
     if ($Variant -eq 'tensorrt' -and $BuilderExe -and -not $forward.ContainsKey('BuilderExe')) {
@@ -278,7 +300,13 @@ vc-vst3 — RVC voice conversion plugin ($Variant build, v$version)
 Install — copy the $installBundleName bundle into a standard VST3 search path:
   %CommonProgramFiles%\VST3\   (e.g. C:\Program Files\Common Files\VST3)
 
-Models — get the shared embedder + F0 models (optional helper):
+Models — choose your voice model and its training embedder:
+In the plugin editor, select an Embedder profile. For an uninstalled profile,
+click Download and use. Installed profiles use the shared GUI/CLI/VST3 cache.
+Custom (last) lets you browse for your own embedder ONNX. Load / Reload applies
+the selection. Downloaded model packages keep their own READMEs and licenses.
+
+To download the legacy ContentVec + RMVPE files instead (optional helper):
     pwsh .\download-models.ps1
 Run it from THIS folder (not from inside the installed plugin). It downloads
 ContentVec + RMVPE into .\assets\. In the plugin GUI, browse to
@@ -288,7 +316,7 @@ not covered by this package's MIT license — see download-models.ps1.
 
 Requirements for this ($Variant) build:
 $(switch ($Variant) {
-    'windowsml' { '  Windows App SDK Runtime 2.x installed (provides ONNX Runtime + DirectML).' }
+    'windowsml' { '  Windows App SDK Runtime 2.x, minimum 2.1, installed (provides ONNX Runtime + DirectML).' }
     'tensorrt'  { '  An up-to-date NVIDIA GPU driver. TensorRT runtime DLLs are bundled — no install needed.' }
 })
 $trtNote

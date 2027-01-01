@@ -4,17 +4,23 @@
 # stack and NO Windows App SDK Runtime installed. Two things make that possible:
 #
 #   * VC_RS_ENABLE_NATIVE_TENSORRT=0 makes vc-core/build.rs skip the cc shim and
-#     the nvinfer link, so the default feature set (windowsml + tensorrt) builds
+#     the nvinfer link, so the lint feature set (windowsml + opt-in tensorrt) builds
 #     and lints without CUDA/TensorRT. The native-TensorRT FFI behind
 #     #[cfg(native_tensorrt)] still needs the GPU SDKs and is only linted locally
 #     via `just lint`; CI cannot cover it.
 #   * `windowsml` loads ORT/DirectML dynamically (ort load-dynamic), so it
 #     type-checks without the runtime DLL present — fine for clippy, which never
-#     opens a session. Tests, which would, run on the self-contained `cpu`
-#     feature (static ORT CPU) instead.
+#     opens a session. Tests that could open one run on the self-contained `cpu`
+#     feature (static ORT CPU) instead. vc-gui/vc-vst3 have no `cpu` feature, so
+#     their tests run on the default (shipped) feature set — safe on a stock
+#     runner because those tests are pure logic (config parsing, labels) and
+#     never open an ORT session, which is the only point load-dynamic resolves
+#     the runtime DLLs.
 #
-# So: clippy on the default (shipped) feature set is the lint gate; tests run on
-# the deterministic `cpu` feature. Keep this green — `-D warnings` is enforced.
+# So: clippy on the default features plus opt-in TensorRT is the lint gate; tests run on
+# the deterministic `cpu` feature (plus the session-free GUI/VST3 suites). Keep
+# this green — `-D warnings` is enforced. `just test-ci` mirrors the test job
+# locally.
 
 name: CI
 
@@ -34,21 +40,20 @@ env:
   VC_RS_ENABLE_NATIVE_TENSORRT: "0"
 
 jobs:
-  # ---- Format + lint: the shipped feature set (windowsml + tensorrt stub) ----
+  # ---- Format + lint: default Windows ML plus opt-in TensorRT stub ----
   lint:
     name: fmt + clippy
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      # rustup installs the toolchain/components from rust-toolchain.toml.
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
       - name: rustfmt (check only)
         run: cargo fmt --all --check
       - name: clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --features tensorrt -- -D warnings
 
   # ---- Tests on the self-contained CPU provider (real, deterministic) ----
   test:
@@ -56,14 +61,29 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
+      - name: TensorRT SDK selection (synthetic fixtures, no NVIDIA SDK)
+        run: pwsh -File scripts/test-tensorrt-sdk.ps1
+      - name: Release ZIP scan (synthetic fixtures)
+        run: pwsh -File scripts/test-release-scan.ps1
       - name: test (cpu feature)
         run: >
           cargo test
           -p vc-core -p vc-app -p vc-cli
           --no-default-features --features cpu
+      # GUI/VST3 unit tests never open an ORT session, so the shipped feature
+      # set runs without the Windows App SDK Runtime (see header). vc-convert
+      # is ORT-free by design (hand-rolled ONNX writer) and featureless.
+      - name: test (vc-gui + vc-vst3 + vc-convert, default features)
+        run: cargo test -p vc-gui -p vc-vst3 -p vc-convert -p vc-models
+      # Separate invocations prevent Cargo feature unification from hiding
+      # package-specific provider and widget visibility regressions.
+      - name: test (GUI Windows ML distribution features)
+        run: cargo test -p vc-gui --no-default-features --features windowsml,rnnoise,gtcrn
+      - name: test (GUI TensorRT distribution features)
+        run: cargo test -p vc-gui --no-default-features --features tensorrt,rnnoise,gtcrn
 
   # ---- Supply chain: licenses, advisories, duplicate/banned deps ----
   cargo-deny:
@@ -71,6 +91,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      # v2.1.1 ships cargo-deny 0.20.2; keep scripts/install-cargo-deny.ps1 aligned.
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25
         with:
           command: check
+          # The action defaults to --all-features, overriding deny.toml's
+          # intended default graph and pulling in optional snapshot renderers.
+          arguments: ""

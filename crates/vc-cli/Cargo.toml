@@ -13,12 +13,10 @@ name = "vc-rs"
 path = "src/main.rs"
 
 [features]
-# The default `vc-rs.exe` supports both Windows ML (CPU/DirectML via the Windows
-# App SDK Runtime) and native TensorRT, so one binary covers both providers and
-# `cargo build`/`cargo test` keep their current backend set. The distribution
-# packages (package.ps1) build single-provider variants explicitly with
-# `--no-default-features --features windowsml|tensorrt|cuda`, mirroring vc-vst3.
-default = ["windowsml", "tensorrt", "rnnoise", "gtcrn"]
+# Windows-first default: Windows ML needs no NVIDIA SDK. Keep this aligned with
+# vc-app/vc-gui; TensorRT packages use --no-default-features --features
+# tensorrt,rnnoise,gtcrn. Revisit the default when Linux support is introduced.
+default = ["windowsml", "rnnoise", "gtcrn"]
 windowsml = ["vc-core/windowsml", "vc-app/windowsml"]
 tensorrt = ["vc-core/tensorrt", "vc-app/tensorrt"]
 cuda = ["vc-core/cuda", "vc-app/cuda"]
@@ -35,6 +33,7 @@ asio = ["vc-app/asio"]
 jack = ["vc-app/jack"]
 
 [dependencies]
+vc-models = { path = "../vc-models" }
 # `clap` is always on (the CLI derives `value_enum` from vc-core's `Provider`);
 # the inference backends are selected through this crate's features above.
 vc-core = { path = "../vc-core", features = ["clap"] }
@@ -42,9 +41,10 @@ vc-app = { path = "../vc-app", default-features = false }
 anyhow.workspace = true
 tracing.workspace = true
 clap = { version = "4.5", features = ["derive"] }
-cpal = "0.18"
+cpal = "0.18.2"
 ctrlc = "3.4"
 hound = "3.5"
+serde_json = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]

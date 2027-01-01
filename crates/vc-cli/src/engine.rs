@@ -9,12 +9,13 @@ use tracing::{debug, info};
 use vc_app::{
     write_wav_mono, DenoiserMode, EngineController, EngineState, LiveParams, RealtimeConfig,
 };
-use vc_core::dsp;
 use vc_core::model_rvc::{
-    set_process_gpu_priority, set_process_power_throttling, ChunkConverter, ChunkOutputConfig,
-    F0Config, GpuPriority, NoiseGateShaping, OutputDynamicsConfig, RvcPipeline, RvcPipelineConfig,
+    convert_finite, set_process_gpu_priority, set_process_power_throttling, ChunkConverter,
+    ChunkOutputConfig, F0Config, GpuPriority, NoiseGateShaping, OutputDynamicsConfig, RvcPipeline,
+    RvcPipelineConfig,
 };
 use vc_core::sola::SmoothingKind;
+use vc_core::validation::RvcChunkTiming;
 
 use crate::cli::{Denoiser, RunArgs, Smoother, WavArgs};
 use crate::join_report::JoinReport;
@@ -103,17 +104,33 @@ pub fn run_realtime(args: RunArgs) -> Result<()> {
         }
         if last_log.elapsed() >= Duration::from_secs(1) {
             last_log = Instant::now();
+            let content_delay_ms = metrics
+                .content_delay_samples
+                .filter(|_| status.output_sample_rate > 0)
+                .map(|samples| {
+                    format!(
+                        "{:.3}",
+                        samples as f64 * 1000.0 / status.output_sample_rate as f64
+                    )
+                })
+                .unwrap_or_else(|| "unknown".to_string());
             info!(
-                "state={:?} chunks={} infer={}us input_rms={:.8} output_rms={:.8} input_overruns={} output_underruns={} output_dropped_samples={} output_buffer_samples={}",
+                "state={:?} chunks={} infer={}us processing={}us content_delay_ms={} (nominal; excludes devices, queues and chunk accumulation) input_rms={:.8} output_rms={:.8} input_overruns={} output_underruns={} output_dropped_samples={} output_buffer_samples={} output_clock_ppm={:.2} output_clock_target_samples={} output_reserve_samples={} output_resample_delay_samples={:?}",
                 status.state,
                 metrics.chunks,
                 metrics.inference_us,
+                metrics.processing_us,
+                content_delay_ms,
                 metrics.input_rms,
                 metrics.output_rms,
                 metrics.input_overruns,
                 metrics.output_underruns,
                 metrics.output_dropped_samples,
                 metrics.output_buffer_samples,
+                metrics.output_clock_correction_ppm,
+                metrics.output_clock_target_samples,
+                metrics.output_reserve_samples,
+                metrics.output_resample_delay_samples,
             );
         }
     }
@@ -125,13 +142,29 @@ fn smoothing_kind(smoother: Smoother) -> SmoothingKind {
     match smoother {
         Smoother::Sola => SmoothingKind::Sola,
         Smoother::Psola => SmoothingKind::Psola,
+        Smoother::PhaseVocoder => SmoothingKind::PhaseVocoder,
     }
 }
 
 pub fn run_wav(args: WavArgs) -> Result<()> {
+    let report_file = args
+        .performance_report
+        .as_deref()
+        .map(crate::performance_report::create)
+        .transpose()?;
+    if let Some(path) = &args.performance_report {
+        let report_path = path.canonicalize()?;
+        for output_path in std::iter::once(&args.output).chain(args.join_report.iter()) {
+            if output_path.canonicalize().is_ok_and(|p| p == report_path) {
+                anyhow::bail!("performance report must differ from WAV and join report outputs");
+            }
+        }
+    }
     args.validate_conversion_options()
         .map_err(anyhow::Error::msg)?;
     let (mut samples, spec) = read_wav_mono(&args.input)?;
+    let chunk_samples =
+        RvcChunkTiming::from_ms(args.chunk_ms, spec.sample_rate)?.input_chunk_samples;
     let denoiser_mode = args.denoiser_mode();
     let pipeline_input_gain = if denoiser_mode == Denoiser::Rnnoise {
         for sample in &mut samples {
@@ -142,7 +175,6 @@ pub fn run_wav(args: WavArgs) -> Result<()> {
     } else {
         args.input_gain
     };
-    let chunk_samples = dsp::chunk_samples_for_rate(spec.sample_rate, args.chunk_ms);
     // Must cover the SOLA window the joiner actually uses, so the model emits
     // enough extra audio to feed `crossfade_ms` + `sola_search_ms` + tail.
     let output_extra_ms = args
@@ -156,11 +188,18 @@ pub fn run_wav(args: WavArgs) -> Result<()> {
     let gpu_priority: GpuPriority = args.gpu_priority.into();
     set_process_gpu_priority(gpu_priority);
     set_process_power_throttling(gpu_priority == GpuPriority::High);
+    let load_started = Instant::now();
+    let load_events = std::cell::RefCell::new(Vec::new());
+    let progress = |event| {
+        load_events.borrow_mut().push(serde_json::json!({
+            "event": format!("{event:?}"), "elapsed_ms": load_started.elapsed().as_secs_f64() * 1000.0
+        }));
+    };
     let pipeline_config = RvcPipelineConfig {
         model: &args.model,
         embedder: &args.embedder,
         embedder_output: args.embedder_output.as_deref(),
-        f0_model: args.f0_model.as_deref(),
+        f0_model: &args.f0_model,
         provider: args.provider,
         gpu_priority,
         gpu_device_id: args.gpu_device_id,
@@ -193,13 +232,17 @@ pub fn run_wav(args: WavArgs) -> Result<()> {
             target_output_rms: args.target_output_rms,
             max_output_gain: args.max_output_gain,
         },
-        progress: None,
+        progress: args
+            .performance_report
+            .as_ref()
+            .map(|_| &progress as &dyn Fn(_)),
     };
-    // GTCRN runs at the 16 kHz seam inside the pipeline (load_with_gtcrn), not as
-    // a device-rate pre-pass like RNNoise. Its ~48 ms fixed delay shifts content
-    // slightly at the clip boundaries; output length still matches the input.
+    // GTCRN stays on the shared 16 kHz seam. The finite core adapter drains and
+    // removes its declared content delay together with the other streaming
+    // buffers, rather than truncating that delayed speech at the clip end.
     let model = load_wav_pipeline(denoiser_mode, args.gtcrn_model.as_deref(), pipeline_config)?;
-    let mut converter = ChunkConverter::new(
+    let load_duration = load_started.elapsed();
+    let converter = ChunkConverter::new(
         model,
         ChunkOutputConfig {
             kind: smoothing_kind(args.smoother),
@@ -210,53 +253,51 @@ pub fn run_wav(args: WavArgs) -> Result<()> {
             tail_discard_ms: args.rvc_output_tail_discard_ms,
         },
     );
-    let mut output = Vec::with_capacity(samples.len());
-    let mut chunks = 0usize;
-    let mut final_tail = Vec::new();
-    let preroll = vec![0.0; chunk_samples];
-    converter.prime(&preroll, spec.sample_rate)?;
-
+    let converted = convert_finite(converter, &samples, spec.sample_rate, chunk_samples)?;
+    let performance = report_file.as_ref().map(|_| {
+        let mut report = crate::performance_report::build(&converted, args.performance_warmup_chunks,
+            chunk_samples as f64 / f64::from(spec.sample_rate) * 1000.0, load_duration);
+        report["load_progress_events"] = serde_json::json!(load_events.into_inner());
+        report["load_progress_scope"] = serde_json::json!("Progress boundaries include preparation; intervals are not isolated model load measurements.");
+        report["requested_provider"] = serde_json::json!(args.provider.label());
+        report["configuration"] = serde_json::json!(format!("{args:?}"));
+        report["sample_rate"] = serde_json::json!(spec.sample_rate);
+        report["catalog_after_conversion"] = crate::performance_report::catalog_snapshot();
+        report
+    });
+    let output = converted.audio;
+    let chunks = converted
+        .chunks
+        .iter()
+        .filter(|chunk| !chunk.flushing)
+        .count();
     let mut join_report = args
         .join_report
         .as_ref()
         .map(|_| JoinReport::new(spec.sample_rate));
 
-    let mut fixed_chunk_pad = Vec::new();
-    let mut chunk_out = Vec::new();
-    for chunk in samples.chunks(chunk_samples) {
-        let model_input = wav_model_input_chunk(chunk, chunk_samples, &mut fixed_chunk_pad);
-        let stats = converter.process_chunk(
-            model_input,
-            spec.sample_rate,
-            Some(&mut final_tail),
-            &mut chunk_out,
-        )?;
+    for chunk in converted.chunks {
         debug!(
-            "wav chunk={} input_samples={} output_samples={}",
-            chunks,
-            chunk.len(),
-            stats.model_output_samples
+            "wav chunk={} flushing={} model_output_samples={}",
+            chunk.index, chunk.flushing, chunk.stats.model_output_samples
         );
-        output.extend_from_slice(&chunk_out);
-        if let Some(report) = join_report.as_mut() {
-            // Record after appending so the seam against the previous chunk is in
-            // `output`. Diagnostics are read back from the converter's smoother.
-            let diag = converter.last_join_diagnostics().unwrap_or_default();
-            // Pre-cap target so `crossfade_capped` reflects the 3/4-of-chunk cap
-            // (the low-latency case), not just the per-chunk runtime clamp.
-            let crossfade_target = converter.join_requested_crossfade_samples().unwrap_or(0);
-            report.record(chunks, &output, chunk_samples, diag, crossfade_target);
+        if let (Some(report), Some(seam)) = (join_report.as_mut(), chunk.seam_sample) {
+            // Measure the written, delay-compensated WAV, not the discarded
+            // startup or FFT FIFO boundary. Drain calls can contain real speech.
+            report.record_at(
+                chunk.index,
+                &output,
+                seam,
+                chunk.join,
+                chunk.requested_crossfade_samples,
+            );
         }
-        chunks += 1;
     }
-    if output.len() < samples.len() {
-        let missing = samples.len() - output.len();
-        output.extend_from_slice(&final_tail[..missing.min(final_tail.len())]);
-    }
-    // Pad a short tail with silence / trim any overshoot so the output length
-    // matches the input exactly.
-    output.resize(samples.len(), 0.0);
     write_wav_mono(&args.output, &output, spec.sample_rate)?;
+    if let (Some(file), Some(report)) = (report_file, performance) {
+        serde_json::to_writer_pretty(file, &report)
+            .context("failed to write performance report")?;
+    }
     info!(
         "wrote {} samples at {} Hz to {} (chunks={})",
         output.len(),
@@ -317,53 +358,167 @@ fn process_rnnoise_finite(_samples: &[f32], _sample_rate: u32) -> Result<Vec<f32
     anyhow::bail!("RNNoise support is not enabled in this build")
 }
 
-fn wav_model_input_chunk<'a>(
-    chunk: &'a [f32],
-    chunk_samples: usize,
-    scratch: &'a mut Vec<f32>,
-) -> &'a [f32] {
-    if chunk.len() < chunk_samples {
-        scratch.clear();
-        scratch.extend_from_slice(chunk);
-        scratch.resize(chunk_samples, 0.0);
-        scratch.as_slice()
-    } else {
-        chunk
-    }
-}
-
 fn read_wav_mono(path: &Path) -> Result<(Vec<f32>, hound::WavSpec)> {
     let mut reader = hound::WavReader::open(path)
         .with_context(|| format!("failed to open {}", path.display()))?;
     let spec = reader.spec();
-    let channels = spec.channels.max(1) as usize;
-    let samples = match spec.sample_format {
-        hound::SampleFormat::Int => reader
-            .samples::<i16>()
-            .collect::<Result<Vec<_>, _>>()?
-            .chunks(channels)
-            .map(|f| f.iter().map(|&x| x as f32 / 32768.0).sum::<f32>() / f.len() as f32)
-            .collect(),
-        hound::SampleFormat::Float => reader
-            .samples::<f32>()
-            .collect::<Result<Vec<_>, _>>()?
-            .chunks(channels)
-            .map(|f| f.iter().copied().sum::<f32>() / f.len() as f32)
-            .collect(),
+    let channels = usize::from(spec.channels);
+    let decoded = match spec.sample_format {
+        hound::SampleFormat::Int => {
+            anyhow::ensure!(
+                matches!(spec.bits_per_sample, 8 | 16 | 24 | 32),
+                "unsupported integer WAV bit depth: {}",
+                spec.bits_per_sample
+            );
+            // Hound centers unsigned PCM8 and sign-extends wider PCM into i32
+            // without scaling. Full scale depends on the source precision,
+            // not the Rust sample type: a fixed i16 scale attenuates PCM8 and
+            // an i16 decoder rejects PCM24/32.
+            let full_scale = (1_u64 << (spec.bits_per_sample - 1)) as f32;
+            reader
+                .samples::<i32>()
+                .map(|sample| sample.map(|value| value as f32 / full_scale))
+                .collect::<Result<Vec<_>, _>>()
+        }
+        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<Vec<_>, _>>(),
     };
+    let decoded = decoded.with_context(|| format!("failed to decode {}", path.display()))?;
+    let frames = decoded.chunks_exact(channels);
+    anyhow::ensure!(
+        frames.remainder().is_empty(),
+        "WAV contains an incomplete channel frame"
+    );
+    let samples = frames
+        .map(|frame| frame.iter().copied().sum::<f32>() / channels as f32)
+        .collect();
     Ok((samples, spec))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::wav_model_input_chunk;
+    use std::fs;
+    use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::read_wav_mono;
+
+    struct TestWav(PathBuf);
+
+    impl TestWav {
+        fn write<T: hound::Sample>(
+            spec: hound::WavSpec,
+            samples: impl IntoIterator<Item = T>,
+        ) -> Self {
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "vc-rs-wav-test-{}-{}-{}.wav",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            let file = Self(path);
+            let mut writer = hound::WavWriter::create(&file.0, spec).unwrap();
+            for sample in samples {
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+            file
+        }
+    }
+
+    impl Drop for TestWav {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn spec(
+        bits_per_sample: u16,
+        sample_format: hound::SampleFormat,
+        channels: u16,
+    ) -> hound::WavSpec {
+        hound::WavSpec {
+            channels,
+            sample_rate: 48_000,
+            bits_per_sample,
+            sample_format,
+        }
+    }
 
     #[test]
-    fn pads_short_wav_chunk() {
-        let mut scratch = Vec::new();
-        assert_eq!(
-            wav_model_input_chunk(&[0.25, -0.5], 4, &mut scratch),
-            &[0.25, -0.5, 0.0, 0.0]
+    fn integer_wav_bit_depths_preserve_equal_full_scale_amplitudes() {
+        let expected: [f32; 8] = [-1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 0.0];
+        for bits in [8, 16, 24, 32] {
+            let full_scale = 1_i64 << (bits - 1);
+            let encoded = expected
+                .iter()
+                .map(|&sample| (f64::from(sample) * full_scale as f64) as i32);
+            let file = TestWav::write(spec(bits, hound::SampleFormat::Int, 1), encoded);
+            let (samples, decoded_spec) = read_wav_mono(&file.0).unwrap();
+            assert_eq!(samples.as_slice(), &expected, "PCM{bits} changed level");
+            assert_eq!(decoded_spec.bits_per_sample, bits);
+            assert_eq!(decoded_spec.sample_rate, 48_000);
+        }
+    }
+
+    #[test]
+    fn integer_and_float_stereo_wav_average_complete_channel_frames() {
+        let integer = TestWav::write(
+            spec(24, hound::SampleFormat::Int, 2),
+            [1_i32 << 22, 0, -(1_i32 << 22), 1_i32 << 21],
         );
+        let (samples, _) = read_wav_mono(&integer.0).unwrap();
+        assert_eq!(samples, [0.25, -0.125]);
+
+        let float = TestWav::write(
+            spec(32, hound::SampleFormat::Float, 2),
+            [1.5_f32, 0.5, -0.5, 0.25],
+        );
+        let (samples, _) = read_wav_mono(&float.0).unwrap();
+        assert_eq!(samples, [1.0, -0.125]);
+    }
+
+    #[test]
+    fn float_mono_wav_preserves_sample_values_without_integer_scaling() {
+        let expected = [1.25_f32, -0.5, 0.0, 0.25];
+        let file = TestWav::write(spec(32, hound::SampleFormat::Float, 1), expected);
+        let (samples, _) = read_wav_mono(&file.0).unwrap();
+        assert_eq!(samples, expected);
+    }
+
+    #[test]
+    fn wav_with_incomplete_channel_frame_is_rejected() {
+        let file = TestWav::write(spec(16, hound::SampleFormat::Int, 2), [1_i32, 2, 3, 4]);
+        let mut bytes = fs::read(&file.0).unwrap();
+        let data_start = hound::WavReader::new(Cursor::new(&bytes))
+            .unwrap()
+            .into_inner()
+            .position() as usize;
+        // Declare three interleaved samples for a stereo stream. Averaging a
+        // short last frame would silently change the final sample's level.
+        bytes[data_start - 4..data_start].copy_from_slice(&6_u32.to_le_bytes());
+        fs::write(&file.0, bytes).unwrap();
+        assert!(read_wav_mono(&file.0).is_err());
+    }
+
+    #[test]
+    fn truncated_wav_sample_is_rejected() {
+        let file = TestWav::write(spec(16, hound::SampleFormat::Int, 1), [1_i32, 2]);
+        let mut bytes = fs::read(&file.0).unwrap();
+        bytes.pop();
+        fs::write(&file.0, bytes).unwrap();
+        assert!(read_wav_mono(&file.0).is_err());
+    }
+
+    #[test]
+    fn invalid_wav_header_is_rejected() {
+        let file = TestWav::write(spec(16, hound::SampleFormat::Int, 1), [0_i32]);
+        fs::write(&file.0, b"invalid WAV header").unwrap();
+        assert!(read_wav_mono(&file.0).is_err());
     }
 }

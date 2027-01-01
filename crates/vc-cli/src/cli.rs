@@ -4,32 +4,16 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use vc_core::validation::{
     validate_conversion_timing, validate_finite_f32, validate_non_negative_f32,
-    validate_unit_interval, ConversionTiming, CONVERSION_TIMING_LIMITS,
+    validate_rvc_chunk_ms, validate_unit_interval, ConversionTiming, CONVERSION_TIMING_LIMITS,
 };
 pub use vc_core::Provider;
 
-/// Default inference backend for this build. The distribution packages are
-/// single-provider (`package.ps1` builds `--no-default-features --features
-/// windowsml|tensorrt`), so the default tracks the one backend that package
-/// ships — Windows ML for the windowsml package, native TensorRT for the
-/// tensorrt package. The combined dev binary (both features, via `cargo build`)
-/// and any CPU-only build fall back to `cpu`, which always works there.
-#[cfg(all(feature = "windowsml", not(feature = "tensorrt")))]
+/// Default inference backend for this build. Delegates to the shared
+/// `vc_core::default_provider` so the CLI, GUI, and VST3 agree: a
+/// single-provider distribution package defaults to its one backend, while the
+/// combined dev binary and the CPU-only build fall back to `cpu`.
 pub fn default_provider() -> Provider {
-    Provider::WindowsMl
-}
-
-#[cfg(all(feature = "tensorrt", not(feature = "windowsml")))]
-pub fn default_provider() -> Provider {
-    Provider::TensorRt
-}
-
-#[cfg(not(any(
-    all(feature = "windowsml", not(feature = "tensorrt")),
-    all(feature = "tensorrt", not(feature = "windowsml")),
-)))]
-pub fn default_provider() -> Provider {
-    Provider::Cpu
+    vc_core::default_provider()
 }
 
 pub const DEFAULT_CROSSFADE_MS: u32 = 85;
@@ -69,6 +53,8 @@ pub enum Command {
     Devices(DevicesArgs),
     /// Inspect ONNX model inputs, outputs, and metadata.
     Inspect(InspectArgs),
+    /// List, import, fetch, or verify pinned embedder packages (no inference).
+    Embedders(EmbeddersArgs),
     /// List or install Windows ML catalog execution providers.
     #[cfg(all(windows, feature = "windowsml"))]
     #[command(name = "windowsml-eps", alias = "windows-ml-eps", alias = "winml-eps")]
@@ -81,6 +67,40 @@ pub enum Command {
     Run(RunArgs),
     /// Run conversion against a wav file for model/DSP verification.
     Wav(WavArgs),
+}
+
+#[derive(Debug, Parser)]
+pub struct EmbeddersArgs {
+    #[command(subcommand)]
+    pub command: EmbeddersCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EmbeddersCommand {
+    /// Show fixed candidates and whether a published source is configured.
+    List,
+    /// Import the exact local ZIP matching the selected ID and version.
+    Import {
+        #[command(flatten)]
+        package: EmbedderPackageArgs,
+        #[arg(long)]
+        zip: PathBuf,
+    },
+    /// Fetch the pinned published asset, or report that its source is unset.
+    Fetch(EmbedderPackageArgs),
+    /// Verify ONNX and all companion documents in the managed cache.
+    Verify(EmbedderPackageArgs),
+}
+
+#[derive(Debug, Parser)]
+pub struct EmbedderPackageArgs {
+    pub id: String,
+    /// Fixed package version, never a latest-version lookup.
+    #[arg(long, default_value = "0.1.0")]
+    pub version: String,
+    /// Override the shared user model-cache root.
+    #[arg(long)]
+    pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -106,10 +126,12 @@ pub struct EngineCacheClearArgs {
     pub yes: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum Smoother {
     Sola,
     Psola,
+    #[default]
+    PhaseVocoder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -177,6 +199,7 @@ impl From<Smoother> for vc_app::Smoother {
         match value {
             Smoother::Sola => Self::Sola,
             Smoother::Psola => Self::Psola,
+            Smoother::PhaseVocoder => Self::PhaseVocoder,
         }
     }
 }
@@ -242,13 +265,13 @@ pub struct RunArgs {
         help = "WASAPI event buffer in milliseconds; 0 uses the device minimum period"
     )]
     pub wasapi_buffer_ms: u32,
-    #[arg(long, default_value_t = DEFAULT_RT_CHUNK_MS)]
+    #[arg(long, default_value_t = DEFAULT_RT_CHUNK_MS, help = "Chunk duration in ms; RVC requires multiples of 10 and integer samples at device/model rates")]
     pub chunk_ms: u32,
     #[arg(long, default_value_t = DEFAULT_CROSSFADE_MS)]
     pub crossfade_ms: u32,
     #[arg(long, default_value_t = DEFAULT_SOLA_SEARCH_MS)]
     pub sola_search_ms: u32,
-    #[arg(long, value_enum, default_value_t = Smoother::Sola)]
+    #[arg(long, value_enum, default_value_t = Smoother::default())]
     pub smoother: Smoother,
     #[arg(long, default_value_t = DEFAULT_RVC_OUTPUT_TAIL_DISCARD_MS)]
     pub rvc_output_tail_discard_ms: u32,
@@ -331,14 +354,14 @@ pub struct WavArgs {
     #[arg(long)]
     pub embedder_output: Option<String>,
     #[arg(long)]
-    pub f0_model: Option<PathBuf>,
+    pub f0_model: PathBuf,
     #[arg(long)]
     pub input: PathBuf,
     #[arg(long)]
     pub output: PathBuf,
-    #[arg(long, default_value_t = DEFAULT_WAV_CHUNK_MS)]
+    #[arg(long, default_value_t = DEFAULT_WAV_CHUNK_MS, help = "Chunk duration in ms; requires multiples of 10 and integer samples at input/model rates")]
     pub chunk_ms: u32,
-    #[arg(long, value_enum, default_value_t = Smoother::Sola)]
+    #[arg(long, value_enum, default_value_t = Smoother::default())]
     pub smoother: Smoother,
     // Exposed so `--join-report` can sweep the SOLA/crossfade window offline;
     // mirrors the realtime command's flags. The 3/4-of-chunk cap in
@@ -410,9 +433,15 @@ pub struct WavArgs {
     #[arg(
         long,
         value_name = "PATH",
-        help = "Write a per-chunk SOLA/PSOLA join report (CSV) for offline seam analysis"
+        help = "Write a per-chunk smoother join report (CSV) for offline seam analysis"
     )]
     pub join_report: Option<PathBuf>,
+    /// Write offline stage/chunk timing samples and summaries as JSON.
+    #[arg(long, value_name = "PATH")]
+    pub performance_report: Option<PathBuf>,
+    /// Initial input chunks excluded from steady-state timing (preroll is separate).
+    #[arg(long, default_value_t = 3, requires = "performance_report")]
+    pub performance_warmup_chunks: usize,
 }
 
 #[derive(Debug, Parser)]
@@ -527,6 +556,11 @@ impl RunArgs {
     }
 
     pub fn validate_conversion_options(&self) -> Result<(), String> {
+        if !self.passthrough
+            || (self.model.is_some() && self.embedder.is_some() && self.f0_model.is_some())
+        {
+            validate_rvc_chunk_ms(self.chunk_ms).map_err(|err| err.to_string())?;
+        }
         validate_common_conversion_options(
             ConversionTiming {
                 chunk_ms: self.chunk_ms,
@@ -567,6 +601,7 @@ impl WavArgs {
     }
 
     pub fn validate_conversion_options(&self) -> Result<(), String> {
+        validate_rvc_chunk_ms(self.chunk_ms).map_err(|err| err.to_string())?;
         validate_common_conversion_options(
             ConversionTiming {
                 chunk_ms: self.chunk_ms,
@@ -670,7 +705,11 @@ mod tests {
         assert!(!args.wasapi_output_exclusive());
         assert_eq!(args.wasapi_buffer_ms, DEFAULT_WASAPI_BUFFER_MS);
         assert_eq!(args.rms_mix_rate, 0.0);
-        assert_eq!(args.smoother, Smoother::Sola);
+        assert_eq!(args.smoother, Smoother::PhaseVocoder);
+        assert_eq!(
+            vc_app::Smoother::from(args.smoother),
+            vc_app::RealtimeConfig::default().smoother
+        );
         assert_eq!(
             args.rvc_output_tail_discard_ms,
             DEFAULT_RVC_OUTPUT_TAIL_DISCARD_MS
@@ -814,6 +853,15 @@ mod tests {
 
     #[test]
     fn parses_windowsml_providers() {
+        for suffix in ["cpu", "gpu", "npu"] {
+            let name = format!("windowsml-openvino-{suffix}");
+            let cli = Cli::try_parse_from(["vc-rs", "run", "--passthrough", "--provider", &name])
+                .unwrap();
+            let Command::Run(args) = cli.command else {
+                panic!("expected run")
+            };
+            assert_eq!(args.provider.label(), name);
+        }
         let cli = Cli::try_parse_from(["vc-rs", "run", "--passthrough", "--provider", "windowsml"])
             .unwrap();
         let Command::Run(args) = cli.command else {
@@ -908,7 +956,7 @@ mod tests {
     }
 
     #[test]
-    fn wav_defaults_to_cpu_provider() {
+    fn wav_defaults_to_build_provider() {
         let cli = Cli::try_parse_from([
             "vc-rs",
             "wav",
@@ -928,7 +976,9 @@ mod tests {
             panic!("expected wav command");
         };
 
-        assert_eq!(args.provider, Provider::Cpu);
+        // Single-provider packages (including TensorRT) use their compiled
+        // backend; the combined developer build falls back to CPU.
+        assert_eq!(args.provider, default_provider());
     }
 
     #[test]
@@ -998,6 +1048,45 @@ mod tests {
     }
 
     #[test]
+    fn explicit_smoother_selection_overrides_defaults_in_run_and_wav() {
+        for (name, expected) in [
+            ("sola", Smoother::Sola),
+            ("psola", Smoother::Psola),
+            ("phase-vocoder", Smoother::PhaseVocoder),
+        ] {
+            let cli =
+                Cli::try_parse_from(["vc-rs", "run", "--passthrough", "--smoother", name]).unwrap();
+            let Command::Run(args) = cli.command else {
+                panic!("expected run");
+            };
+            assert_eq!(args.smoother, expected);
+            let cli = Cli::try_parse_from([
+                "vc-rs",
+                "wav",
+                "--input",
+                "input.wav",
+                "--output",
+                "output.wav",
+                "--model",
+                "model.onnx",
+                "--embedder",
+                "embedder.onnx",
+                "--f0-model",
+                "f0.onnx",
+                "--smoother",
+                name,
+                "--performance-report",
+                "timing.json",
+            ])
+            .unwrap();
+            let Command::Wav(args) = cli.command else {
+                panic!("expected wav");
+            };
+            assert_eq!(args.smoother, expected);
+        }
+    }
+
+    #[test]
     fn rvc_output_tail_discard_defaults_to_10_ms_for_rvc_commands() {
         let cli = Cli::try_parse_from(["vc-rs", "run", "--passthrough"]).unwrap();
         let Command::Run(args) = cli.command else {
@@ -1026,7 +1115,7 @@ mod tests {
         let Command::Wav(args) = cli.command else {
             panic!("expected wav command");
         };
-        assert_eq!(args.smoother, Smoother::Sola);
+        assert_eq!(args.smoother, Smoother::PhaseVocoder);
         assert_eq!(
             args.rvc_output_tail_discard_ms,
             DEFAULT_RVC_OUTPUT_TAIL_DISCARD_MS
@@ -1268,6 +1357,49 @@ mod tests {
             panic!("expected wav command");
         };
         assert!(args.validate_conversion_options().is_err());
+    }
+
+    #[test]
+    fn rvc_chunk_validation_covers_run_wav_and_switchable_passthrough() {
+        for command in ["run", "wav"] {
+            let mut command_line = vec![
+                "vc-rs",
+                command,
+                "--model",
+                "model.onnx",
+                "--embedder",
+                "embedder.onnx",
+                "--f0-model",
+                "f0.onnx",
+                "--chunk-ms",
+                "25",
+            ];
+            if command == "wav" {
+                command_line.extend(["--input", "input.wav", "--output", "output.wav"]);
+            }
+            let cli = Cli::try_parse_from(command_line.clone()).unwrap();
+            let error = match cli.command {
+                Command::Run(args) => args.validate_conversion_options().unwrap_err(),
+                Command::Wav(args) => args.validate_conversion_options().unwrap_err(),
+                _ => panic!("unexpected command"),
+            };
+            assert!(error.contains("multiple of 10"));
+            if command == "run" {
+                command_line.push("--passthrough");
+                let Command::Run(args) = Cli::try_parse_from(command_line).unwrap().command else {
+                    panic!("expected run command");
+                };
+                assert!(args.validate_conversion_options().is_err());
+            }
+        }
+        let Command::Run(args) =
+            Cli::try_parse_from(["vc-rs", "run", "--passthrough", "--chunk-ms", "25"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected run command");
+        };
+        args.validate_conversion_options().unwrap();
     }
 
     #[test]
@@ -1589,6 +1721,33 @@ mod tests {
     fn doctor() {
         let cli = Cli::try_parse_from(["vc-rs", "doctor"]).unwrap();
         assert!(matches!(cli.command, Command::Doctor));
+    }
+
+    #[test]
+    fn performance_warmup_requires_opt_in_report() {
+        let base = [
+            "vc-rs",
+            "wav",
+            "--input",
+            "in.wav",
+            "--output",
+            "out.wav",
+            "--model",
+            "rvc.onnx",
+            "--embedder",
+            "contentvec.onnx",
+            "--f0-model",
+            "rmvpe.onnx",
+        ];
+        assert!(Cli::try_parse_from(base).is_ok());
+        let mut explicit = base.to_vec();
+        explicit.extend(["--performance-warmup-chunks", "0"]);
+        assert!(Cli::try_parse_from(&explicit).is_err());
+        explicit.extend(["--performance-report", "timing.json"]);
+        let Command::Wav(args) = Cli::try_parse_from(explicit).unwrap().command else {
+            panic!("expected wav command");
+        };
+        assert_eq!(args.performance_warmup_chunks, 0);
     }
 
     #[test]

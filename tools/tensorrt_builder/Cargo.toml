@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+# This helper has its own lockfile and release profile. Stop Cargo from
+# discovering a parent checkout when packaging from a nested Git worktree.
+[workspace]
+
 [build-dependencies]
 cc = "1"
 

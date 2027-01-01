@@ -5,7 +5,9 @@
 //! sessions can continue resolving package-graph DLLs; do not call shutdown from
 //! a model/session drop path or from realtime audio code.
 
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -18,8 +20,14 @@ const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
 const ERROR_SUCCESS: i32 = 0;
 const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
-const WINDOWS_APP_SDK_2_1: u32 = 0x0002_0001;
+const WINDOWS_APP_SDK_MAJOR: u32 = 0x0002_0000;
+// Starting with SDK 2.x the bootstrapper ignores majorMinorVersion's minor
+// bits. Enforce the C catalog API's 2.1 floor through PACKAGE_VERSION instead;
+// keep this packed Major.Minor.Build.Revision in sync with the Store manifest
+// default in scripts/package-store-msix.ps1. Zero here accepts older runtimes.
+const WINDOWS_APP_RUNTIME_MIN_VERSION: u64 = (2u64 << 48) | (1u64 << 32);
 const WINDOWS_ML_BOOTSTRAP_ENV: &str = "VC_RS_WINDOWSML_BOOTSTRAP_DLL";
+const WINDOWS_APP_RUNTIME_FAMILY: &str = "Microsoft.WindowsAppRuntime.2_8wekyb3d8bbwe";
 
 type Hmodule = *mut c_void;
 type Farproc = *mut c_void;
@@ -60,10 +68,19 @@ struct WinMLEpInfoRaw {
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryW(name: *const u16) -> Hmodule;
+    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> Hmodule;
+    fn GetModuleHandleExW(flags: u32, address: *const u16, module: *mut Hmodule) -> i32;
+    fn GetModuleFileNameW(module: Hmodule, filename: *mut u16, size: u32) -> u32;
     fn GetProcAddress(module: Hmodule, name: *const c_char) -> Farproc;
     fn GetCurrentPackageFullName(
         package_full_name_length: *mut u32,
         package_full_name: *mut u16,
+    ) -> i32;
+    fn GetCurrentPackageInfo(
+        flags: u32,
+        buffer_length: *mut u32,
+        buffer: *mut u8,
+        count: *mut u32,
     ) -> i32;
 }
 
@@ -75,6 +92,7 @@ extern "system" {
 
 struct BootstrapState {
     _module: Option<Hmodule>,
+    runtime_directory: PathBuf,
 }
 
 unsafe impl Send for BootstrapState {}
@@ -113,14 +131,22 @@ impl CatalogExecutionProvider {
         }
     }
 
-    pub fn vc_provider_name(self) -> &'static str {
+    /// The `Provider` that selects this catalog EP. One half of the bijection
+    /// with [`Provider::catalog_ep`]; every other `CatalogExecutionProvider` ↔
+    /// `Provider` correspondence is derived from this pair.
+    pub fn vc_provider(self) -> crate::Provider {
         match self {
-            Self::NvTensorRtRtx => "windowsml-nvtrtx",
-            Self::Qnn => "windowsml-qnn",
-            Self::OpenVino => "windowsml-openvino",
-            Self::MiGraphX => "windowsml-migraphx",
-            Self::VitisAi => "windowsml-vitisai",
+            Self::NvTensorRtRtx => crate::Provider::WindowsMlNvTensorRtRtx,
+            Self::Qnn => crate::Provider::WindowsMlQnn,
+            Self::OpenVino => crate::Provider::WindowsMlOpenVino,
+            Self::MiGraphX => crate::Provider::WindowsMlMiGraphX,
+            Self::VitisAi => crate::Provider::WindowsMlVitisAi,
         }
+    }
+
+    pub fn vc_provider_name(self) -> &'static str {
+        // Derived from the provider's own label so the two can't drift.
+        self.vc_provider().label()
     }
 
     pub fn from_catalog_name(name: &str) -> Option<Self> {
@@ -128,6 +154,28 @@ impl CatalogExecutionProvider {
             .iter()
             .find(|candidate| candidate.catalog_name == name)
             .map(|candidate| candidate.provider)
+    }
+}
+
+impl crate::Provider {
+    /// The Windows ML catalog EP this provider selects, if any. The single
+    /// `Provider` → `CatalogExecutionProvider` map (inverse of
+    /// [`CatalogExecutionProvider::vc_provider`]); `sessions::load_session` and
+    /// [`provider_prepare_pending`] both read it here instead of re-deriving it.
+    pub fn catalog_ep(self) -> Option<CatalogExecutionProvider> {
+        match self {
+            crate::Provider::WindowsMlNvTensorRtRtx => {
+                Some(CatalogExecutionProvider::NvTensorRtRtx)
+            }
+            crate::Provider::WindowsMlQnn => Some(CatalogExecutionProvider::Qnn),
+            crate::Provider::WindowsMlOpenVino
+            | crate::Provider::WindowsMlOpenVinoCpu
+            | crate::Provider::WindowsMlOpenVinoGpu
+            | crate::Provider::WindowsMlOpenVinoNpu => Some(CatalogExecutionProvider::OpenVino),
+            crate::Provider::WindowsMlMiGraphX => Some(CatalogExecutionProvider::MiGraphX),
+            crate::Provider::WindowsMlVitisAi => Some(CatalogExecutionProvider::VitisAi),
+            _ => None,
+        }
     }
 }
 
@@ -203,11 +251,44 @@ pub(crate) fn try_register_catalog_ep(provider: CatalogExecutionProvider) -> Res
     }
     // Explicit provider: download/prepare the EP when the catalog lists it but it
     // is not yet Ready. Only a successful registration is cached.
-    let registered = register_catalog_ep_inner(provider)?;
+    let registered = register_catalog_ep_inner(provider, true)?;
     if registered {
         mark_catalog_ep_registered(provider);
     }
     Ok(registered)
+}
+
+/// The catalog EPs this device's Windows ML catalog lists, as `Provider`s, in
+/// vc-rs priority order — including not-yet-installed (`NotPresent`) ones, since
+/// selecting them triggers a download on load. Enumerated once and cached for
+/// the process, so front-end pickers can call it freely; enumeration failure
+/// (no Windows ML runtime) yields an empty list and the picker shows only the
+/// build's base providers.
+pub fn available_catalog_providers() -> &'static [crate::Provider] {
+    static CACHE: OnceLock<Vec<crate::Provider>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let listed = list_catalog_providers().unwrap_or_default();
+        CATALOG_PRIORITY
+            .iter()
+            .map(|candidate| candidate.provider)
+            .filter(|ep| listed.iter().any(|info| info.vc_provider == Some(*ep)))
+            .map(CatalogExecutionProvider::vc_provider)
+            // CATALOG_PRIORITY lists TensorRT-RTX twice (two catalog spellings);
+            // collapse to one entry per provider while keeping priority order.
+            .fold(Vec::new(), |mut acc, provider| {
+                if !acc.contains(&provider) {
+                    acc.push(provider);
+                    if provider == crate::Provider::WindowsMlOpenVino {
+                        acc.extend([
+                            crate::Provider::WindowsMlOpenVinoCpu,
+                            crate::Provider::WindowsMlOpenVinoGpu,
+                            crate::Provider::WindowsMlOpenVinoNpu,
+                        ]);
+                    }
+                }
+                acc
+            })
+    })
 }
 
 pub fn list_catalog_providers() -> Result<Vec<CatalogProviderInfo>> {
@@ -226,6 +307,50 @@ pub fn list_catalog_providers() -> Result<Vec<CatalogProviderInfo>> {
         )?;
         Ok(providers)
     })
+}
+
+/// Prepare the installed OpenVINO EP and inspect its hardware. NotReady is a
+/// normal per-process state; library paths can remain empty until EnsureReady.
+/// Return None for a listed NotPresent EP until the user authorizes acquisition.
+/// Call on a UI-owned background thread, never on an audio callback.
+pub(crate) fn probe_openvino_devices(allow_download: bool) -> Result<Option<Vec<crate::Provider>>> {
+    ensure_initialized()?;
+    let provider = CatalogExecutionProvider::OpenVino;
+    if catalog_ep_cache(provider).get().is_none() {
+        let providers = list_catalog_providers()?;
+        let entry = select_catalog_provider_info(&providers, provider)
+            .context("OpenVINO EP is not listed by Windows ML on this machine")?;
+        if entry.ready_state == CatalogReadyState::NotPresent && !allow_download {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            register_catalog_ep_inner(provider, allow_download)?,
+            "OpenVINO EP is not installed or is not listed by Windows ML"
+        );
+        mark_catalog_ep_registered(provider);
+    }
+    let env = Environment::current()?;
+    let mut available = Vec::new();
+    let mut enumerated = false;
+    for device in env.devices() {
+        enumerated = true;
+        if CatalogExecutionProvider::from_catalog_name(device.ep()?)
+            != Some(CatalogExecutionProvider::OpenVino)
+        {
+            continue;
+        }
+        for &candidate in crate::Provider::OPENVINO_DEVICES {
+            if candidate.openvino_device_type() == Some(device.hardware_device().ty())
+                && !available.contains(&candidate)
+            {
+                available.push(candidate);
+            }
+        }
+    }
+    // ort's devices() iterator suppresses GetEpDevices errors and becomes
+    // empty. Do not turn a failed enumeration into three disabled choices.
+    anyhow::ensure!(enumerated, "ONNX Runtime did not return a device list");
+    Ok(Some(available))
 }
 
 pub fn select_best_catalog_provider(
@@ -252,10 +377,10 @@ pub fn select_catalog_provider_info(
     )
 }
 
-fn select_catalog_provider_info_by_candidates<'a>(
-    providers: &'a [CatalogProviderInfo],
+fn select_catalog_provider_info_by_candidates(
+    providers: &[CatalogProviderInfo],
     candidates: impl Iterator<Item = &'static CatalogCandidate>,
-) -> Option<&'a CatalogProviderInfo> {
+) -> Option<&CatalogProviderInfo> {
     let mut fallback = None;
     for candidate in candidates {
         for provider in providers
@@ -327,32 +452,97 @@ pub fn catalog_provider_requires_prepare(provider: CatalogExecutionProvider) -> 
 /// but not-yet-ready Windows ML catalog EP. `NotPresent` is intentionally false:
 /// ordinary model load should not install absent catalog packages.
 pub fn provider_prepare_pending(provider: crate::Provider) -> bool {
-    let ep = match provider {
-        crate::Provider::WindowsMlNvTensorRtRtx => CatalogExecutionProvider::NvTensorRtRtx,
-        crate::Provider::WindowsMlOpenVino => CatalogExecutionProvider::OpenVino,
-        crate::Provider::WindowsMlQnn => CatalogExecutionProvider::Qnn,
-        crate::Provider::WindowsMlMiGraphX => CatalogExecutionProvider::MiGraphX,
-        crate::Provider::WindowsMlVitisAi => CatalogExecutionProvider::VitisAi,
-        _ => return false,
+    let Some(ep) = provider.catalog_ep() else {
+        return false;
     };
     matches!(catalog_provider_requires_prepare(ep), Ok(true))
+}
+
+/// Explicit preparation for frontends that present download/terms before model
+/// loading. This shares registration and its process cache with RvcPipeline;
+/// callers must obtain consent before invoking it, never from an audio callback.
+pub fn prepare_provider(provider: crate::Provider) -> Result<()> {
+    ensure_initialized()?;
+    if let Some(ep) = provider.catalog_ep() {
+        if !try_register_catalog_ep(ep)? {
+            bail!("The selected execution provider is not available on this device");
+        }
+    } else if provider == crate::Provider::WindowsMl {
+        try_register_best_catalog_ep()?;
+    }
+    Ok(())
+}
+
+/// Read-only readiness check for setup. It never invokes EnsureReady. Auto
+/// selection may fall through multiple candidates, so every listed candidate
+/// that might need acquisition must be covered by the explicit prepare action.
+pub fn preparation_required(provider: crate::Provider) -> Result<bool> {
+    let entries = list_catalog_providers()?;
+    if let Some(ep) = provider.catalog_ep() {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.vc_provider == Some(ep))
+            .ok_or_else(|| {
+                anyhow!("The selected execution provider is not available on this device")
+            })?;
+        return Ok(entry.ready_state != CatalogReadyState::Ready);
+    }
+    Ok(provider == crate::Provider::WindowsMl
+        && entries.iter().any(|entry| {
+            entry.vc_provider.is_some() && entry.ready_state == CatalogReadyState::NotReady
+        }))
 }
 
 fn initialize() -> Result<BootstrapState, String> {
     initialize_inner().map_err(|err| format!("{err:#}"))
 }
 
+fn bundled_bootstrap_path() -> Result<PathBuf> {
+    // vc-core is linked into the EXE or VST3 DLL. current_exe() would locate
+    // the DAW, and AddDllDirectory does not affect ordinary LoadLibraryW unless
+    // the host opts into that search policy. Resolve our own module by address
+    // instead; never change the DAW's process-wide DLL policy to load Windows ML.
+    let mut module = ptr::null_mut();
+    let flags = 0x0000_0004 | 0x0000_0002; // FROM_ADDRESS | UNCHANGED_REFCOUNT
+    if unsafe {
+        GetModuleHandleExW(
+            flags,
+            bundled_bootstrap_path as *const () as *const u16,
+            &mut module,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error()).context("failed to locate Windows ML module");
+    }
+    let mut buffer = vec![0u16; 260];
+    loop {
+        let len = unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) };
+        if len == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("failed to resolve Windows ML module path");
+        }
+        if (len as usize) < buffer.len() {
+            let mut path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len as usize]));
+            path.set_file_name("Microsoft.WindowsAppRuntime.Bootstrap.dll");
+            return Ok(path);
+        }
+        buffer.resize(buffer.len() * 2, 0);
+    }
+}
+
 fn initialize_inner() -> Result<BootstrapState> {
     let com = ComInit::new()?;
-    let (bootstrap_path, bootstrap_path_from_env) = std::env::var(WINDOWS_ML_BOOTSTRAP_ENV)
-        .map(|path| (path, true))
-        .unwrap_or_else(|_| {
-            (
-                "Microsoft.WindowsAppRuntime.Bootstrap.dll".to_string(),
-                false,
-            )
-        });
-    let wide_path = wide(&bootstrap_path);
+    let (bootstrap_path, bootstrap_path_from_env) = match std::env::var_os(WINDOWS_ML_BOOTSTRAP_ENV)
+    {
+        Some(path) => (PathBuf::from(path), true),
+        None => (bundled_bootstrap_path()?, false),
+    };
+    let wide_path: Vec<u16> = bootstrap_path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let bootstrap_path = bootstrap_path.display();
     let module = unsafe { LoadLibraryW(wide_path.as_ptr()) };
     let module = if module.is_null() {
         let load_error = std::io::Error::last_os_error();
@@ -380,7 +570,14 @@ fn initialize_inner() -> Result<BootstrapState> {
         let initialize2: MddBootstrapInitialize2 =
             unsafe { load_symbol(module, b"MddBootstrapInitialize2\0")? };
         check_hr(
-            unsafe { initialize2(WINDOWS_APP_SDK_2_1, ptr::null(), 0, 0) },
+            unsafe {
+                initialize2(
+                    WINDOWS_APP_SDK_MAJOR,
+                    ptr::null(),
+                    WINDOWS_APP_RUNTIME_MIN_VERSION,
+                    0,
+                )
+            },
             "MddBootstrapInitialize2(Windows App SDK Runtime 2.1)",
         )
         .context(
@@ -389,8 +586,22 @@ fn initialize_inner() -> Result<BootstrapState> {
         Some(module)
     };
 
-    let committed = ort::init_from("onnxruntime.dll")
-        .context("failed to load Windows ML ONNX Runtime from Windows App Runtime")?
+    // Windows 10's unpackaged DLL search can choose System32 before the paths
+    // added by bootstrap. Use only the resolved package graph, not an installed
+    // package scan (which could select a different runtime from bootstrap/MSIX).
+    let runtime_directory = runtime_directory(&current_graph_packages()?)?;
+    let ort_path = runtime_directory.join("onnxruntime.dll");
+    // DirectML is also delay-loaded by ORT. Pin the matching copy first; merely
+    // giving ORT an absolute path does not control later dependency searches.
+    load_runtime_library(&runtime_directory.join("DirectML.dll"))?;
+    load_runtime_library(&ort_path)?;
+    let committed = ort::init_from(&ort_path)
+        .with_context(|| {
+            format!(
+                "failed to load Windows ML ONNX Runtime from {}",
+                ort_path.display()
+            )
+        })?
         .commit();
     if !committed {
         bail!(
@@ -399,7 +610,131 @@ fn initialize_inner() -> Result<BootstrapState> {
     }
 
     drop(com);
-    Ok(BootstrapState { _module: module })
+    Ok(BootstrapState {
+        _module: module,
+        runtime_directory,
+    })
+}
+
+// ABI layouts from appmodel.h. The buffer returned by GetCurrentPackageInfo
+// contains PACKAGE_INFO[count] followed by the strings its pointers reference.
+#[repr(C)]
+struct PackageId {
+    reserved: u32,
+    processor_architecture: u32,
+    version: u64,
+    name: *mut u16,
+    publisher: *mut u16,
+    resource_id: *mut u16,
+    publisher_id: *mut u16,
+}
+
+#[repr(C)]
+struct PackageInfo {
+    reserved: u32,
+    flags: u32,
+    path: *mut u16,
+    full_name: *mut u16,
+    family_name: *mut u16,
+    id: PackageId,
+}
+
+struct GraphPackage {
+    family: OsString,
+    version: u64,
+    path: PathBuf,
+}
+
+fn current_graph_packages() -> Result<Vec<GraphPackage>> {
+    // HEAD | DIRECT | STATIC | DYNAMIC. Opt into dynamic dependencies explicitly:
+    // Windows App SDK hooks this API on Windows 10; Windows 11 provides it natively.
+    // STATIC also includes the declared framework dependency in Store/MSIX apps.
+    const FLAGS: u32 = 0x10 | 0x20 | 0x0008_0000 | 0x0010_0000;
+    let mut bytes = 0;
+    let mut count = 0;
+    let mut rc = unsafe { GetCurrentPackageInfo(FLAGS, &mut bytes, ptr::null_mut(), &mut count) };
+    loop {
+        if rc != ERROR_INSUFFICIENT_BUFFER {
+            bail!("failed to read Windows App Runtime package graph: GetCurrentPackageInfo returned 0x{rc:08X}");
+        }
+        // u64 storage provides PACKAGE_INFO alignment, unlike Vec<u8>. A host
+        // may add dependencies concurrently, so retry if the required size grows.
+        let mut buffer = vec![0u64; (bytes as usize).div_ceil(8)];
+        rc = unsafe {
+            GetCurrentPackageInfo(FLAGS, &mut bytes, buffer.as_mut_ptr().cast(), &mut count)
+        };
+        if rc == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if rc != ERROR_SUCCESS {
+            bail!("failed to read Windows App Runtime package graph: GetCurrentPackageInfo returned 0x{rc:08X}");
+        }
+        if count as usize > buffer.len() * 8 / std::mem::size_of::<PackageInfo>() {
+            bail!("Windows App Runtime package graph returned an invalid package count");
+        }
+        let packages = unsafe {
+            std::slice::from_raw_parts(buffer.as_ptr().cast::<PackageInfo>(), count as usize)
+        };
+        return packages
+            .iter()
+            .map(|package| {
+                Ok(GraphPackage {
+                    family: graph_string(&buffer, package.family_name)?,
+                    version: package.id.version,
+                    path: PathBuf::from(graph_string(&buffer, package.path)?),
+                })
+            })
+            .collect();
+    }
+}
+
+fn graph_string(buffer: &[u64], value: *const u16) -> Result<OsString> {
+    let start = buffer.as_ptr() as usize;
+    let end = start + std::mem::size_of_val(buffer);
+    let address = value as usize;
+    if address < start || address >= end || !address.is_multiple_of(2) {
+        bail!("Windows App Runtime package graph returned an invalid string pointer");
+    }
+    // Bound the scan to the owning buffer, which remains alive until all graph
+    // strings have been copied. No raw package pointers escape this function.
+    let units = unsafe { std::slice::from_raw_parts(value, (end - address) / 2) };
+    let len = units
+        .iter()
+        .position(|&unit| unit == 0)
+        .context("Windows App Runtime package graph returned an unterminated string")?;
+    Ok(OsString::from_wide(&units[..len]))
+}
+
+fn runtime_directory(packages: &[GraphPackage]) -> Result<PathBuf> {
+    let package = packages
+        .iter()
+        .find(|package| {
+            package.family == WINDOWS_APP_RUNTIME_FAMILY
+                && package.version >= WINDOWS_APP_RUNTIME_MIN_VERSION
+        })
+        .context("Windows App Runtime 2.1 or newer was not found in the current package graph")?;
+    if !package.path.is_absolute() {
+        bail!("Windows App Runtime package graph returned a non-absolute runtime path");
+    }
+    Ok(package.path.clone())
+}
+
+fn load_runtime_library(path: &Path) -> Result<Hmodule> {
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // DLL_LOAD_DIR | SYSTEM32: resolve immediate dependencies beside this DLL
+    // and in Windows, without changing the DAW's process-wide search policy.
+    let module = unsafe { LoadLibraryExW(name.as_ptr(), ptr::null_mut(), 0x100 | 0x800) };
+    if module.is_null() {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "failed to load Windows ML runtime library {}",
+                path.display()
+            )
+        });
+    }
+    // Deliberately retain this reference for the process lifetime, like bootstrap
+    // and ORT. Sessions/catalog callbacks can outlive any one frontend worker.
+    Ok(module)
 }
 
 fn has_package_identity() -> Result<bool> {
@@ -441,7 +776,10 @@ fn register_best_catalog_ep_inner() -> Result<Option<CatalogExecutionProvider>> 
     })
 }
 
-fn register_catalog_ep_inner(provider: CatalogExecutionProvider) -> Result<bool> {
+fn register_catalog_ep_inner(
+    provider: CatalogExecutionProvider,
+    allow_not_present: bool,
+) -> Result<bool> {
     with_catalog(|catalog_api, catalog| {
         let mut saw_candidate = false;
         let mut last_error = None;
@@ -450,7 +788,7 @@ fn register_catalog_ep_inner(provider: CatalogExecutionProvider) -> Result<bool>
             .filter(|candidate| candidate.provider == provider)
         {
             saw_candidate = true;
-            match try_register_candidate(catalog_api, catalog, candidate, true) {
+            match try_register_candidate(catalog_api, catalog, candidate, allow_not_present) {
                 Ok(true) => {
                     info!(
                         "registered Windows ML catalog EP {}",
@@ -706,13 +1044,15 @@ struct CatalogApi {
 
 impl CatalogApi {
     fn load() -> Result<Self> {
-        let module_name = wide("Microsoft.Windows.AI.MachineLearning.dll");
-        let module = unsafe { LoadLibraryW(module_name.as_ptr()) };
-        if module.is_null() {
-            bail!(
-                "failed to load Microsoft.Windows.AI.MachineLearning.dll from Windows App SDK Runtime"
-            );
-        }
+        let state = WINDOWS_ML_BOOTSTRAP
+            .get_or_init(initialize)
+            .as_ref()
+            .map_err(|err| anyhow!(err.clone()))?;
+        let module = load_runtime_library(
+            &state
+                .runtime_directory
+                .join("Microsoft.Windows.AI.MachineLearning.dll"),
+        )?;
         Ok(Self {
             _module: module,
             create: unsafe { load_symbol(module, b"WinMLEpCatalogCreate\0")? },
@@ -771,9 +1111,189 @@ const CATALOG_PRIORITY: &[CatalogCandidate] = &[
     },
 ];
 
+struct ComInit {
+    should_uninitialize: bool,
+}
+
+impl ComInit {
+    fn new() -> Result<Self> {
+        let hr = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
+        match hr {
+            0 | 1 => Ok(Self {
+                should_uninitialize: true,
+            }),
+            RPC_E_CHANGED_MODE => Ok(Self {
+                should_uninitialize: false,
+            }),
+            hr if hr < 0 => bail!("CoInitializeEx failed: HRESULT 0x{:08X}", hr as u32),
+            _ => Ok(Self {
+                should_uninitialize: false,
+            }),
+        }
+    }
+}
+
+impl Drop for ComInit {
+    fn drop(&mut self) {
+        if self.should_uninitialize {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+unsafe fn load_symbol<T>(module: Hmodule, name: &'static [u8]) -> Result<T> {
+    let symbol = GetProcAddress(module, name.as_ptr().cast());
+    if symbol.is_null() {
+        let name = std::str::from_utf8(&name[..name.len() - 1]).unwrap_or("<non-utf8>");
+        bail!("GetProcAddress({name}) failed for Windows App SDK bootstrapper");
+    }
+    Ok(std::mem::transmute_copy(&symbol))
+}
+
+fn check_hr(hr: Hresult, what: &str) -> Result<()> {
+    if hr < 0 {
+        bail!("{what} failed: HRESULT 0x{:08X}", hr as u32);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn graph_package(family: &str, version: u64, path: &str) -> GraphPackage {
+        GraphPackage {
+            family: family.into(),
+            version,
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn runtime_selection_uses_graph_order_and_required_family_and_version() {
+        let packages = [
+            graph_package("Other.Framework_8wekyb3d8bbwe", u64::MAX, r"C:\other"),
+            graph_package(WINDOWS_APP_RUNTIME_FAMILY, 2u64 << 48, r"C:\old"),
+            graph_package(
+                WINDOWS_APP_RUNTIME_FAMILY,
+                WINDOWS_APP_RUNTIME_MIN_VERSION,
+                r"C:\selected",
+            ),
+            graph_package(WINDOWS_APP_RUNTIME_FAMILY, u64::MAX, r"C:\newer"),
+        ];
+        assert_eq!(
+            runtime_directory(&packages).unwrap(),
+            Path::new(r"C:\selected")
+        );
+        assert!(runtime_directory(&packages[..2]).is_err());
+        assert!(runtime_directory(&[]).is_err());
+        assert!(runtime_directory(&[graph_package(
+            WINDOWS_APP_RUNTIME_FAMILY,
+            WINDOWS_APP_RUNTIME_MIN_VERSION,
+            "relative",
+        )])
+        .is_err());
+    }
+
+    #[test]
+    fn graph_strings_are_copied_within_the_owning_buffer() {
+        let mut buffer = [u64::MAX; 2];
+        let units = unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u16>(), 8) };
+        units[..3].copy_from_slice(&[0x65E5, 0x672C, 0]);
+        let value = buffer.as_ptr().cast::<u16>();
+        assert_eq!(
+            graph_string(&buffer, value).unwrap(),
+            OsString::from("日本")
+        );
+        assert!(graph_string(&buffer, ptr::null()).is_err());
+        assert!(graph_string(&buffer, unsafe { value.add(8) }).is_err());
+        assert!(graph_string(&buffer, unsafe { value.add(3) }).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an installed Windows App Runtime and bootstrap DLL"]
+    fn runtime_ignores_executable_adjacent_onnxruntime() {
+        // Reproduce the name collision even on Windows 11: ort::init_from with
+        // a basename prefers an EXE-adjacent DLL. A renamed system DLL is valid
+        // to load but has no OrtGetApiBase, like the Windows 10 System32 stub.
+        // Run in a fresh process so another test cannot initialize ORT first.
+        let bootstrap = std::env::var_os(WINDOWS_ML_BOOTSTRAP_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| bundled_bootstrap_path().unwrap())
+            .canonicalize()
+            .unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "vc-rs-runtime-shadow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let executable = directory.join("runtime-test.exe");
+        let decoy = directory.join("onnxruntime.dll");
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        std::fs::copy(system.join("System32/version.dll"), &decoy).unwrap();
+        let result = std::process::Command::new(&executable)
+            .env(WINDOWS_ML_BOOTSTRAP_ENV, bootstrap)
+            .args([
+                "--exact",
+                "windows_ml::tests::runtime_libraries_load_from_the_resolved_package_graph",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output();
+        std::fs::remove_file(&decoy).unwrap();
+        std::fs::remove_file(&executable).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
+        let result = result.unwrap();
+        assert!(
+            result.status.success(),
+            "child failed: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an installed Windows App Runtime and bootstrap DLL"]
+    fn runtime_libraries_load_from_the_resolved_package_graph() {
+        ensure_initialized().unwrap();
+        let expected = runtime_directory(&current_graph_packages().unwrap()).unwrap();
+        let catalog = CatalogApi::load().unwrap();
+        for (name, symbol) in [
+            ("onnxruntime.dll", b"OrtGetApiBase\0".as_slice()),
+            ("DirectML.dll", b"DMLCreateDevice\0".as_slice()),
+            (
+                "Microsoft.Windows.AI.MachineLearning.dll",
+                b"WinMLEpCatalogCreate\0".as_slice(),
+            ),
+        ] {
+            let module = load_runtime_library(&expected.join(name)).unwrap();
+            assert!(!unsafe { GetProcAddress(module, symbol.as_ptr().cast()) }.is_null());
+            let mut path = vec![0u16; 32768];
+            let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+            assert!(len > 0 && (len as usize) < path.len());
+            let loaded = PathBuf::from(OsString::from_wide(&path[..len as usize]));
+            assert_eq!(loaded, expected.join(name));
+            eprintln!("Windows ML loaded {}", loaded.display());
+        }
+        assert!(!catalog._module.is_null());
+        // A real ORT environment is also created; the tiny-RVC tests cover inference.
+        Environment::current().unwrap();
+    }
+
+    #[test]
+    fn bundled_bootstrap_is_next_to_the_containing_module() {
+        // Unit tests are EXEs. A hosted DLL smoke test must additionally check
+        // this resolves beside the plugin rather than beside its host EXE.
+        let expected = std::env::current_exe()
+            .unwrap()
+            .with_file_name("Microsoft.WindowsAppRuntime.Bootstrap.dll");
+        assert_eq!(bundled_bootstrap_path().unwrap(), expected);
+    }
 
     fn provider(name: &str, ready_state: CatalogReadyState) -> CatalogProviderInfo {
         CatalogProviderInfo {
@@ -785,6 +1305,23 @@ mod tests {
             ready_state,
             certification: 0,
             vc_provider: CatalogExecutionProvider::from_catalog_name(name),
+        }
+    }
+
+    #[test]
+    fn catalog_ep_and_vc_provider_are_inverses() {
+        // Every catalog EP round-trips through the single bijection, and its
+        // provider-name string stays in step with the provider's own label.
+        for ep in [
+            CatalogExecutionProvider::NvTensorRtRtx,
+            CatalogExecutionProvider::Qnn,
+            CatalogExecutionProvider::OpenVino,
+            CatalogExecutionProvider::MiGraphX,
+            CatalogExecutionProvider::VitisAi,
+        ] {
+            let provider = ep.vc_provider();
+            assert_eq!(provider.catalog_ep(), Some(ep));
+            assert_eq!(ep.vc_provider_name(), provider.label());
         }
     }
 
@@ -869,54 +1406,4 @@ mod tests {
             Some(CatalogExecutionProvider::NvTensorRtRtx)
         );
     }
-}
-
-struct ComInit {
-    should_uninitialize: bool,
-}
-
-impl ComInit {
-    fn new() -> Result<Self> {
-        let hr = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
-        match hr {
-            0 | 1 => Ok(Self {
-                should_uninitialize: true,
-            }),
-            RPC_E_CHANGED_MODE => Ok(Self {
-                should_uninitialize: false,
-            }),
-            hr if hr < 0 => bail!("CoInitializeEx failed: HRESULT 0x{:08X}", hr as u32),
-            _ => Ok(Self {
-                should_uninitialize: false,
-            }),
-        }
-    }
-}
-
-impl Drop for ComInit {
-    fn drop(&mut self) {
-        if self.should_uninitialize {
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
-unsafe fn load_symbol<T>(module: Hmodule, name: &'static [u8]) -> Result<T> {
-    let symbol = GetProcAddress(module, name.as_ptr().cast());
-    if symbol.is_null() {
-        let name = std::str::from_utf8(&name[..name.len() - 1]).unwrap_or("<non-utf8>");
-        bail!("GetProcAddress({name}) failed for Windows App SDK bootstrapper");
-    }
-    Ok(std::mem::transmute_copy(&symbol))
-}
-
-fn check_hr(hr: Hresult, what: &str) -> Result<()> {
-    if hr < 0 {
-        bail!("{what} failed: HRESULT 0x{:08X}", hr as u32);
-    }
-    Ok(())
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
